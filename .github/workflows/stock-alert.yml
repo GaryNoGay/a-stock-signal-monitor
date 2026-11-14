@@ -11,10 +11,14 @@ on:
   schedule:
     # ⚠️ GitHub Actions 的 cron 用的是 UTC 时间，且最小粒度为 5 分钟
     # 深交所交易时段 09:15-11:32 / 13:00-15:05 (UTC+8)，可转债与股票一致
-    #   -> 对应 UTC 01:15-03:32 / 05:00-07:05
-    # 下面覆盖 UTC 1-3 点和 5-7 点的周一到周五，跳过午休那一小时
-    # 精确的交易时段判断由 stock_monitor.py 内部完成，多跑的空轮次会立即退出
-    - cron: '*/5 1-3,5-7 * * 1-5'
+    #   -> UTC 01:15-03:32 / 05:00-07:05
+    # 按 5 分钟粒度精确覆盖，共 54 轮/交易日（旧的整段写法是 72 轮，含 18 次盘前盘后空跑）
+    # 脚本内部还会再判一次时段，节假日/非盘中直接退出，作为兜底
+    - cron: '15-55/5 1 * * 1-5'   # UTC 01:15-01:55 → 09:15-09:55
+    - cron: '*/5 2 * * 1-5'       # UTC 02:00-02:55 → 10:00-10:55
+    - cron: '0-30/5 3 * * 1-5'    # UTC 03:00-03:30 → 11:00-11:30
+    - cron: '*/5 5-6 * * 1-5'     # UTC 05:00-06:55 → 13:00-14:55
+    - cron: '0-5/5 7 * * 1-5'     # UTC 07:00-07:05 → 15:00-15:05
 
   workflow_dispatch:
     # 允许在 Actions 页面点按钮手动跑一次，方便调试
@@ -53,7 +57,7 @@ jobs:
       # 脚本只用标准库，不需要 pip install，省下十几秒运行时长
 
       - name: 恢复上一轮的触发状态
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: state.json
           # key 带 run_id 保证每次都是新键（同键不会覆盖旧缓存）
@@ -73,8 +77,10 @@ jobs:
         run: python3 stock_monitor.py
 
       - name: 保存本轮触发状态
-        if: always()
-        uses: actions/cache@v4
+        # 非交易时段脚本会提前退出、不生成 state.json，此时跳过保存，避免缓存路径报错
+        # 拆成 restore/save 两个专用 action，避免隐式 post 与显式保存争用同一个 key
+        if: ${{ always() && hashFiles('state.json') != '' }}
+        uses: actions/cache/save@v4
         with:
           path: state.json
           key: state-${{ github.run_id }}
