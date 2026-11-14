@@ -1,0 +1,80 @@
+name: 宙邦转债价格监控
+
+# 放到仓库的 .github/workflows/ 目录下，文件名保持 .yml 后缀。
+# 必须提交到默认分支（通常是 main），定时任务才会生效。
+
+on:
+  # 推送代码后自动跑一次常规检查；部署验证请用下面的 Run workflow + force_run=true
+  push:
+    branches: [main]
+
+  schedule:
+    # ⚠️ GitHub Actions 的 cron 用的是 UTC 时间，且最小粒度为 5 分钟
+    # 深交所交易时段 09:15-11:32 / 13:00-15:05 (UTC+8)，可转债与股票一致
+    #   -> 对应 UTC 01:15-03:32 / 05:00-07:05
+    # 下面覆盖 UTC 1-3 点和 5-7 点的周一到周五，跳过午休那一小时
+    # 精确的交易时段判断由 stock_monitor.py 内部完成，多跑的空轮次会立即退出
+    - cron: '*/5 1-3,5-7 * * 1-5'
+
+  workflow_dispatch:
+    # 允许在 Actions 页面点按钮手动跑一次，方便调试
+    inputs:
+      force_run:
+        description: '忽略交易时段判断，强制执行一次（true/false）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
+
+# 上一次还没跑完就跳过本次，避免并发写坏状态文件
+concurrency:
+  group: stock-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 脚本只用标准库，不需要 pip install，省下十几秒运行时长
+
+      - name: 恢复上一轮的触发状态
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          # key 带 run_id 保证每次都是新键（同键不会覆盖旧缓存）
+          key: state-${{ github.run_id }}
+          # 按前缀回退，命中最近一次保存的状态
+          restore-keys: state-
+
+      - name: 执行价格监控
+        env:
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          DINGTALK_KEYWORD: ${{ secrets.DINGTALK_KEYWORD }}
+          # 选填：不建这条 Secret 时，脚本用内置的「宙邦转债 210 / 170」默认规则
+          STOCK_RULES: ${{ secrets.STOCK_RULES }}
+          # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
+          FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
+        run: python3 stock_monitor.py
+
+      - name: 保存本轮触发状态
+        if: always()
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}

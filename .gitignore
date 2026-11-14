@@ -1,0 +1,13 @@
+# 一键部署脚本本身不进仓库（含 GitHub 部署逻辑，虽无密钥）
+/deploy.py
+
+# 根目录这份是参考副本，正式生效的是 .github/workflows/ 下那份
+/stock-alert.yml
+
+# 完整部署说明留在本地，仓库里用精简的 README.md
+/部署说明.md
+
+# 本地运行状态与缓存
+state.json
+__pycache__/
+*.pyc

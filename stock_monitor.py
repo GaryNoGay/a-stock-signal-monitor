@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+宙邦转债价格监控 -> 钉钉机器人推送
+================================
+运行形态：单次执行（跑一遍就退出），由 GitHub Actions 定时触发
+依赖：仅 Python 3 标准库，无需 pip install，省 Actions 运行时长
+
+默认监控标的：宙邦转债（sz123158），上限 210、下限 170，单位元/张。
+             写在下面的 DEFAULT_RULES 里；如果配置了 STOCK_RULES，则以它为准。
+
+所有敏感配置从环境变量读取（在 GitHub 仓库 Settings -> Secrets and variables
+-> Actions 里配置），代码里不出现任何密钥：
+
+  DINGTALK_WEBHOOK   必填  钉钉机器人 Webhook 完整地址
+  DINGTALK_SECRET    选填  机器人「加签」密钥（SEC 开头）；用关键词模式则留空
+  DINGTALK_KEYWORD   选填  消息里必带的关键词，默认「股价预警」
+  STOCK_RULES        选填  监控规则，JSON 或多行文本，格式见 load_rules()；
+                           留空时使用 DEFAULT_RULES 的默认规则
+  STATE_FILE         选填  去重状态文件路径，默认 state.json
+  FORCE_RUN          选填  设为 1 时忽略交易时段判断（本地调试用）
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+# SECTION: config
+CST = timezone(timedelta(hours=8))  # 东八区，深交所交易时间基准
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+def env(name, default=""):
+    """读取环境变量；未定义或空白（GitHub 未配置的 Secret 会是空串）都用默认值"""
+    v = os.environ.get(name)
+    if v is None or not v.strip():
+        return default
+    return v.strip()
+
+
+WEBHOOK = env("DINGTALK_WEBHOOK")
+SECRET = env("DINGTALK_SECRET")
+KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
+
+# 默认监控规则：宙邦转债（sz123158），上限 210 元/张，下限 170 元/张
+# 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
+DEFAULT_RULES = "sz123158,宙邦转债,210,170"
+RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
+STATE_FILE = env("STATE_FILE", "state.json")
+FORCE_RUN = env("FORCE_RUN") == "1"
+
+
+def log(msg):
+    print(f"[{datetime.now(CST):%H:%M:%S}] {msg}", flush=True)
+
+
+def _num(v):
+    """安全转 float，空值/非法值返回 None"""
+    if v is None:
+        return None
+    try:
+        s = str(v).strip()
+        if not s:
+            return None
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+# SECTION: rules
+def load_rules(raw):
+    """解析监控规则，支持两种写法。
+
+    写法一（JSON 数组，推荐）：
+      [
+        {"code": "sz123158", "name": "宙邦转债", "high": 210, "low": 170}
+      ]
+      high = 上限价（现价 >= high 触发）
+      low  = 下限价（现价 <= low  触发）
+      某一侧不想监控就填 null 或直接省略该字段
+      价格单位随标的：可转债是「元/张」，股票是「元/股」
+
+    写法二（多行文本，每行一条，逗号分隔）：
+      # 代码,名称,上限价,下限价     留空表示该方向不监控
+      sz123158,宙邦转债,210,170
+
+    代码前缀：沪市 sh，深市 sz，北交所 bj
+    深市可转债用 12 开头的 6 位代码加 sz 前缀（如 sz123158 宙邦转债），
+    与股票共用同一行情接口，最新价同样在下标 3。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+
+    if raw.startswith("["):
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError as e:
+            log(f"STOCK_RULES 不是合法 JSON：{e}")
+            return []
+        out = []
+        for it in items:
+            if not isinstance(it, dict) or not it.get("code"):
+                continue
+            code = str(it["code"]).strip().lower()
+            out.append({
+                "code": code,
+                "name": str(it.get("name") or code).strip(),
+                "high": _num(it.get("high")),
+                "low": _num(it.get("low")),
+            })
+        return out
+
+    out = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        parts += [""] * (4 - len(parts))
+        if not parts[0]:
+            continue
+        out.append({
+            "code": parts[0].lower(),
+            "name": parts[1] or parts[0],
+            "high": _num(parts[2]),
+            "low": _num(parts[3]),
+        })
+    return out
+
+
+# SECTION: quotes
+def _http_get(url, timeout=8, extra_headers=None):
+    headers = {"User-Agent": UA}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def price_tencent(codes):
+    """腾讯行情（主源）：一次请求批量取多个标的，返回 {code: price}
+
+    返回文本形如 v_sz123158="51~宙邦转债~123158~177.100~...";
+    以 ~ 分隔，下标 3 为最新价（社区公认字段位置，非官方文档）
+    可转债与股票字段位置一致，已实测
+    """
+    url = "https://qt.gtimg.cn/q=" + ",".join(codes)
+    raw = _http_get(url).decode("gbk", errors="ignore")
+    out = {}
+    for chunk in raw.split(";"):
+        chunk = chunk.strip()
+        if "=" not in chunk:
+            continue
+        var, _, val = chunk.partition("=")
+        code = var.strip().replace("v_", "", 1)
+        fields = val.strip().strip('"').split("~")
+        if code and len(fields) > 3:
+            p = _num(fields[3])
+            if p and p > 0:
+                out[code] = p
+    return out
+
+
+def price_sina(codes):
+    """新浪行情（兜底源）：必须带 Referer，否则返回 403
+
+    返回文本形如 var hq_str_sz123158="宙邦转债,今开,昨收,现价,...";
+    以逗号分隔，下标 3 为最新价
+    可转债与股票字段位置一致，已实测
+    """
+    url = "https://hq.sinajs.cn/list=" + ",".join(codes)
+    raw = _http_get(url, extra_headers={
+        "Referer": "https://finance.sina.com.cn"
+    }).decode("gbk", errors="ignore")
+    out = {}
+    for chunk in raw.split(";"):
+        chunk = chunk.strip()
+        if "=" not in chunk:
+            continue
+        var, _, val = chunk.partition("=")
+        code = var.strip().replace("var ", "", 1).replace("hq_str_", "", 1)
+        fields = val.strip().strip('"').split(",")
+        if code and len(fields) > 3:
+            p = _num(fields[3])
+            if p and p > 0:
+                out[code] = p
+    return out
+
+
+def fetch_prices(codes):
+    """依次尝试主源和兜底源，返回 ({code: price}, 源名称)"""
+    for fn, label in ((price_tencent, "腾讯"), (price_sina, "新浪")):
+        try:
+            got = fn(codes)
+            if got:
+                return got, label
+            log(f"{label}行情返回空数据，尝试下一个源")
+        except Exception as e:
+            log(f"{label}行情获取失败：{type(e).__name__}: {e}")
+    return {}, "无"
+
+
+# SECTION: session
+def session_state(now):
+    """判断当前是否处于深交所交易时段（可转债与股票一致，含集合竞价和收盘缓冲）"""
+    if now.weekday() >= 5:
+        return False, "周末休市"
+    m = now.hour * 60 + now.minute
+    if 9 * 60 + 15 <= m <= 11 * 60 + 32:
+        return True, "上午盘"
+    if 12 * 60 + 55 <= m <= 15 * 60 + 5:
+        return True, "下午盘"
+    return False, f"非交易时段（{now:%H:%M}）"
+
+
+# SECTION: state
+def load_state():
+    """读取去重状态；跨日自动清空，保证每个交易日都能重新提醒一次"""
+    today = datetime.now(CST).strftime("%Y-%m-%d")
+    state = {}
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        state = {}
+    except Exception as e:
+        log(f"状态文件读取失败，按空状态处理：{e}")
+        state = {}
+
+    if state.get("date") != today:
+        if state.get("date"):
+            log(f"日期滚动 {state.get('date')} -> {today}，清空已触发记录")
+        state = {"date": today, "fired": {}}
+    state.setdefault("date", today)
+    if not isinstance(state.get("fired"), dict):
+        state["fired"] = {}
+    return state
+
+
+def save_state(state):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log(f"状态写入失败：{e}")
+
+
+# SECTION: dingtalk
+def send_dingtalk(title, markdown_text):
+    """推送 markdown 消息到钉钉群机器人，成功返回 True"""
+    if not WEBHOOK:
+        log("未配置 DINGTALK_WEBHOOK，跳过推送")
+        return False
+
+    url = WEBHOOK
+    if SECRET:
+        ts = str(round(time.time() * 1000))
+        string_to_sign = f"{ts}\n{SECRET}".encode("utf-8")
+        digest = hmac.new(SECRET.encode("utf-8"), string_to_sign,
+                          hashlib.sha256).digest()
+        sign = urllib.parse.quote_plus(base64.b64encode(digest))
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}timestamp={ts}&sign={sign}"
+
+    payload = json.dumps({
+        "msgtype": "markdown",
+        "markdown": {"title": title, "text": markdown_text},
+    }).encode("utf-8")
+
+    req = urllib.request.Request(url, data=payload, headers={
+        "Content-Type": "application/json;charset=utf-8",
+        "User-Agent": UA,
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read().decode("utf-8")
+        result = json.loads(body)
+        if result.get("errcode") == 0:
+            return True
+        log(f"钉钉返回错误：{result}")
+        if result.get("errcode") == 310000:
+            log("  -> 310000 常见原因：加签密钥错误、服务器时间偏差超 1 小时、"
+                "或消息未包含自定义关键词")
+    except Exception as e:
+        log(f"钉钉推送异常：{type(e).__name__}: {e}")
+    return False
+
+
+# SECTION: main
+def main():
+    now = datetime.now(CST)
+    log(f"===== 运行时间 {now:%Y-%m-%d %H:%M:%S} (UTC+8) =====")
+
+    rules = load_rules(RULES_RAW)
+    if not rules:
+        log("监控规则为空或解析失败，没有可监控的标的，退出")
+        return 0
+
+    ok, why = session_state(now)
+    if not ok:
+        if not FORCE_RUN:
+            log(f"{why}，本次跳过（设 FORCE_RUN=1 可强制执行）")
+            return 0
+        log(f"{why}，但 FORCE_RUN=1，继续执行")
+    else:
+        log(f"当前处于{why}")
+
+    codes = [r["code"] for r in rules]
+    prices, source = fetch_prices(codes)
+    if not prices:
+        log("两个行情源都没拿到数据，本次跳过")
+        return 1
+    log(f"行情源：{source}，成功获取 {len(prices)}/{len(codes)} 只")
+
+    state = load_state()
+    fired = state["fired"]
+    fired_before = dict(fired)  # 快照：推送失败时回滚，保证下一轮能重试
+    hits = []
+
+    for r in rules:
+        price = prices.get(r["code"])
+        if price is None:
+            log(f"{r['name']}({r['code']})：无行情数据，跳过")
+            continue
+        log(f"{r['name']}({r['code']})：现价 {price}")
+
+        for direction, limit, verb in (("high", r["high"], "突破上限"),
+                                       ("low", r["low"], "跌破下限")):
+            if limit is None:
+                continue
+            triggered = price >= limit if direction == "high" else price <= limit
+            if not triggered:
+                continue
+            key = f"{r['code']}|{direction}|{limit}"
+            if key in fired:
+                log(f"  -> {verb} {limit}（今日 {fired[key]} 已提醒，跳过）")
+                continue
+            fired[key] = f"{now:%H:%M:%S}"
+            log(f"  -> 触发：{verb} {limit}")
+            hits.append(
+                f"- **{r['name']}**（{r['code'].upper()}）"
+                f"{verb} **{limit}**，现价 **{price}**"
+            )
+
+    if not hits:
+        log("本轮无触发条件")
+        save_state(state)
+        return 0
+
+    # 多条触发合并成一条消息发送：既省钉钉每月额度，也避开 20 条/分钟限流
+    text = (f"### {KEYWORD}\n\n"
+            + "\n".join(hits)
+            + f"\n\n> 数据源：{source}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+
+    if send_dingtalk(KEYWORD, text):
+        log(f"推送成功，共 {len(hits)} 条告警")
+        save_state(state)
+    else:
+        # 推送失败：回滚本轮新增的触发记录，下一轮会重试，避免漏报
+        state["fired"] = fired_before
+        save_state(state)
+        if not WEBHOOK:
+            log("未配置 Webhook，已回滚触发状态（配置后下一轮会重新提醒）")
+        else:
+            log("推送失败，已回滚触发状态，下一轮将重试")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
