@@ -6,7 +6,7 @@
 运行形态：单次执行（跑一遍就退出），由 GitHub Actions 定时触发
 依赖：仅 Python 3 标准库，无需 pip install，省 Actions 运行时长
 
-默认监控标的：宙邦转债（sz123158），上限 210、下限 145，单位元/张。
+默认监控标的：宙邦转债（sz123158），上限 210、下限 160，单位元/张。
              写在下面的 DEFAULT_RULES 里；如果配置了 STOCK_RULES，则以它为准。
 
 所有敏感配置从环境变量读取（在 GitHub 仓库 Settings -> Secrets and variables
@@ -50,9 +50,9 @@ WEBHOOK = env("DINGTALK_WEBHOOK")
 SECRET = env("DINGTALK_SECRET")
 KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 
-# 默认监控规则：宙邦转债（sz123158），上限 210 元/张，下限 145 元/张
+# 默认监控规则：宙邦转债（sz123158），上限 210 元/张，下限 160 元/张
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
-DEFAULT_RULES = "sz123158,宙邦转债,210,145"
+DEFAULT_RULES = "sz123158,宙邦转债,210,160"
 RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
 STATE_FILE = env("STATE_FILE", "state.json")
 FORCE_RUN = env("FORCE_RUN") == "1"
@@ -81,7 +81,7 @@ def load_rules(raw):
 
     写法一（JSON 数组，推荐）：
       [
-        {"code": "sz123158", "name": "宙邦转债", "high": 210, "low": 145}
+        {"code": "sz123158", "name": "宙邦转债", "high": 210, "low": 160}
       ]
       high = 上限价（现价 >= high 触发）
       low  = 下限价（现价 <= low  触发）
@@ -90,7 +90,7 @@ def load_rules(raw):
 
     写法二（多行文本，每行一条，逗号分隔）：
       # 代码,名称,上限价,下限价     留空表示该方向不监控
-      sz123158,宙邦转债,210,145
+      sz123158,宙邦转债,210,160
 
     代码前缀：沪市 sh，深市 sz，北交所 bj
     深市可转债用 12 开头的 6 位代码加 sz 前缀（如 sz123158 宙邦转债），
