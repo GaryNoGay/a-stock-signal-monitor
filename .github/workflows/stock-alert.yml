@@ -76,7 +76,7 @@ jobs:
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
           DINGTALK_KEYWORD: ${{ secrets.DINGTALK_KEYWORD }}
-          # 选填：不建这条 Secret 时，脚本用内置的「宙邦转债 210 / 170」默认规则
+          # 选填：不建这条 Secret 时，脚本用内置的「宙邦转债 210 / 145」默认规则
           STOCK_RULES: ${{ secrets.STOCK_RULES }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
