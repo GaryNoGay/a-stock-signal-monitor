@@ -356,6 +356,9 @@ def check_tdx_signals(rules, state, now):
             continue
 
         sources.append(source)
+        log(f"{r['name']}({code})：{source}，共 {len(rows)} 根分钟线，"
+            f"末根 {rows[-1]['hhmm']} 趋势线 {rows[-1]['trend']:.1f}｜"
+            f"现价 {rows[-1]['close']:.3f}｜中线1 {rows[-1]['mid']:.3f}")
         # 最后一根若是「当前分钟」，OHLC 尚未走完，把它排除以免信号闪现误报；
         # 盘后运行时最后一根已收盘，则正常纳入。
         settled = (rows[:-1] if len(rows) > 1
@@ -370,7 +373,7 @@ def check_tdx_signals(rules, state, now):
             # 新功能首次上线 / 缓存丢失：只看最后一根已完成的分钟，
             # 避免把当天历史信号一次性全推出来刷屏
             candidates = settled[-1:]
-            log(f"{r['name']}({code})：首次运行，仅检查最后 1 根 {cursor}")
+            log(f"{r['name']}({code})：{source}，首次运行，仅检查最后 1 根 {cursor}")
         else:
             candidates = [x for x in settled
                           if x["ts"] > last_bar and x["date"] == today]
