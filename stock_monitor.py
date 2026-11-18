@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-宙邦转债价格监控 -> 钉钉机器人推送
+宙邦转债监控 -> 钉钉机器人推送
 ================================
 运行形态：单次执行（跑一遍就退出），由 GitHub Actions 定时触发
 依赖：仅 Python 3 标准库，无需 pip install，省 Actions 运行时长
 
-默认监控标的：宙邦转债（sz123158），上限 210、下限 160，单位元/张。
-             写在下面的 DEFAULT_RULES 里；如果配置了 STOCK_RULES，则以它为准。
+监控两路信号，合并在同一条钉钉消息里推送：
+  1) 价格阈值：宙邦转债（sz123158）上限 210 / 下限 160，单位元/张。
+  2) 分时买卖提示指标：tdx_signal.py 复现通达信 1 分钟周期副图公式，
+     逐根回放 320 根跨日 1 分钟 K 线，检测 ★买 / 下单买入 / 准备买入 /
+     低吸买点 / ★卖 / 下单卖出 / 准备卖出 / 高抛卖点，共 8 类信号。
+     云端每 5 分钟被唤醒时补算「自上次运行以来新增的分钟」，不漏信号，
+     代价是最多约 5 分钟延迟；详见 tdx_signal.py 与 部署说明.md。
+
+价格规则写在下面的 DEFAULT_RULES 里；如果配置了 STOCK_RULES，则以它为准。
 
 所有敏感配置从环境变量读取（在 GitHub 仓库 Settings -> Secrets and variables
 -> Actions 里配置），代码里不出现任何密钥：
@@ -17,6 +24,8 @@
   DINGTALK_KEYWORD   选填  消息里必带的关键词，默认「股价预警」
   STOCK_RULES        选填  监控规则，JSON 或多行文本，格式见 load_rules()；
                            留空时使用 DEFAULT_RULES 的默认规则
+  SIGNAL_ENABLED     选填  设为 0 时关闭分时指标信号（价格阈值仍照常监控）
+  SIGNAL_CODES       选填  只对这些代码算分时信号，逗号分隔；留空=全部标的
   STATE_FILE         选填  去重状态文件路径，默认 state.json
   FORCE_RUN          选填  设为 1 时忽略交易时段判断（本地调试用）
 """
@@ -30,6 +39,8 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+
+import tdx_signal  # 通达信分时买卖提示指标复现（同目录模块）
 
 # SECTION: config
 CST = timezone(timedelta(hours=8))  # 东八区，深交所交易时间基准
@@ -56,6 +67,12 @@ DEFAULT_RULES = "sz123158,宙邦转债,210,160"
 RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
 STATE_FILE = env("STATE_FILE", "state.json")
 FORCE_RUN = env("FORCE_RUN") == "1"
+
+# 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
+# 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
+SIGNAL_ENABLED = env("SIGNAL_ENABLED", "1") != "0"
+SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
+               if c.strip()}
 
 
 def log(msg):
@@ -225,7 +242,12 @@ def session_state(now):
 
 # SECTION: state
 def load_state():
-    """读取去重状态；跨日自动清空，保证每个交易日都能重新提醒一次"""
+    """读取去重状态；跨日自动清空触发记录，但保留分时信号回放游标。
+
+    fired      按交易日清空，保证状态类信号每天能重新提醒一次
+    sig_cursor 每个标的已处理到的最后一根 1 分钟 K 线时间戳，跨日保留，
+               否则隔夜会把昨天已处理过的 bar 又当成新 bar 重复推送
+    """
     today = datetime.now(CST).strftime("%Y-%m-%d")
     state = {}
     try:
@@ -237,11 +259,14 @@ def load_state():
         log(f"状态文件读取失败，按空状态处理：{e}")
         state = {}
 
+    cursors = state.get("sig_cursor")
     if state.get("date") != today:
         if state.get("date"):
             log(f"日期滚动 {state.get('date')} -> {today}，清空已触发记录")
-        state = {"date": today, "fired": {}}
+        state = {"date": today, "fired": {}, "sig_cursor": cursors or {}}
     state.setdefault("date", today)
+    if not isinstance(state.get("sig_cursor"), dict):
+        state["sig_cursor"] = {}
     if not isinstance(state.get("fired"), dict):
         state["fired"] = {}
     return state
@@ -294,6 +319,98 @@ def send_dingtalk(title, markdown_text):
     except Exception as e:
         log(f"钉钉推送异常：{type(e).__name__}: {e}")
     return False
+
+
+# SECTION: tdx signal
+def check_tdx_signals(rules, state, now):
+    """回放 1 分钟 K 线，检测通达信分时买卖指标信号。
+
+    返回 (hits 文本列表, 待提交的游标 dict, 数据源名)。
+    游标不直接写进 state：只有本轮钉钉推送成功（或本轮无待发消息）时，
+    main 才会提交它；推送失败则回滚，下一轮重新检查同一批 bar 重试，
+    避免「标记已处理却没发出去」造成漏报。
+    """
+    if not SIGNAL_ENABLED:
+        return [], {}, ""
+
+    hits = []
+    sources = []
+    pending = {}
+    fired = state["fired"]
+    cursors = state["sig_cursor"]
+    today = now.strftime("%Y%m%d")
+    cur_hhmm = now.strftime("%H%M")
+
+    for r in rules:
+        code = r["code"]
+        if SIGNAL_ONLY and code not in SIGNAL_ONLY:
+            continue
+        try:
+            rows, source = tdx_signal.scan(code)
+        except Exception as e:
+            log(f"{r['name']}({code}) 分时指标计算异常：{type(e).__name__}: {e}")
+            continue
+        if not rows:
+            # 取不到数据就不推进游标，下一轮会自动补算这一段，不漏信号
+            log(f"{r['name']}({code})：分钟K线获取失败，本轮跳过且不推进游标")
+            continue
+
+        sources.append(source)
+        # 最后一根若是「当前分钟」，OHLC 尚未走完，把它排除以免信号闪现误报；
+        # 盘后运行时最后一根已收盘，则正常纳入。
+        settled = (rows[:-1] if len(rows) > 1
+                   and rows[-1]["ts"][8:] == cur_hhmm else rows)
+        if not settled:
+            continue
+        cursor = settled[-1]["ts"]
+        last_bar = cursors.get(code)
+        first_run = not last_bar
+
+        if first_run:
+            # 新功能首次上线 / 缓存丢失：只看最后一根已完成的分钟，
+            # 避免把当天历史信号一次性全推出来刷屏
+            candidates = settled[-1:]
+            log(f"{r['name']}({code})：首次运行，仅检查最后 1 根 {cursor}")
+        else:
+            candidates = [x for x in settled
+                          if x["ts"] > last_bar and x["date"] == today]
+            log(f"{r['name']}({code})：{source}，回放 {len(candidates)} 根新分钟"
+                f"（游标 {last_bar} → {cursor}）")
+
+        pending[code] = cursor
+
+        picked = []
+        for bar in candidates:
+            for s in bar["signals"]:
+                # cross 类按 bar 时间戳去重（一天可多次出现独立买点）；
+                # state 类按交易日去重（连续成立，一天只提醒一次）
+                key = (f"{code}|sig|{s['name']}|day" if s["kind"] == "state"
+                       else f"{code}|sig|{s['name']}|{bar['ts']}")
+                if key in fired:
+                    log(f"  -> {bar['hhmm']} {s['name']}（已提醒，跳过）")
+                    continue
+                fired[key] = bar["hhmm"]
+                picked.append((bar, s))
+                log(f"  -> 触发：{bar['hhmm']} {s['name']}｜{s['detail']}")
+
+        if not picked:
+            continue
+        # 买 / 卖分行展示，仍合并进同一条钉钉消息（省额度、避限流）
+        for side, label in (("buy", "买入"), ("sell", "卖出")):
+            group = [(b, s) for b, s in picked if s["side"] == side]
+            if not group:
+                continue
+            names = list(dict.fromkeys(s["name"] for _, s in group))
+            times = sorted({b["hhmm"] for b, _ in group})
+            span = times[0] if len(times) == 1 else f"{times[0]}~{times[-1]}"
+            last = group[-1][0]
+            hits.append(
+                f"- **{r['name']}**（{code.upper()}）分时{label}信号 {span}："
+                + "、".join(f"`{x}`" for x in names)
+                + f"｜最新 {last['hhmm']}：趋势线 {last['trend']:.1f}，"
+                  f"现价 {last['close']:.3f}，中线1 {last['mid']:.3f}"
+            )
+    return hits, pending, "/".join(dict.fromkeys(sources))
 
 
 # SECTION: main
@@ -352,23 +469,40 @@ def main():
                 f"{verb} **{limit}**，现价 **{price}**"
             )
 
+    # 分时买卖指标信号（与价格阈值并行；异常不能影响价格监控这条主线）
+    pending_cursors = {}
+    sig_source = ""
+    try:
+        sig_hits, pending_cursors, sig_source = check_tdx_signals(
+            rules, state, now)
+        hits.extend(sig_hits)
+    except Exception as e:
+        log(f"分时信号检查异常（价格阈值不受影响）：{type(e).__name__}: {e}")
+        pending_cursors = {}
+        state["fired"] = fired_before  # 避免留下「已标记却没推送」的半个状态
+
     if not hits:
         log("本轮无触发条件")
+        state["sig_cursor"].update(pending_cursors)
         save_state(state)
         return 0
 
     # 多条触发合并成一条消息发送：既省钉钉每月额度，也避开 20 条/分钟限流
+    src_label = source + (f"＋{sig_source}" if sig_source else "")
     text = (f"### {KEYWORD}\n\n"
             + "\n".join(hits)
-            + f"\n\n> 数据源：{source}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+            + f"\n\n> 数据源：{src_label}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
 
     if send_dingtalk(KEYWORD, text):
         log(f"推送成功，共 {len(hits)} 条告警")
+        state["sig_cursor"].update(pending_cursors)
         save_state(state)
     else:
-        # 推送失败：回滚本轮新增的触发记录，下一轮会重试，避免漏报
+        # 推送失败：回滚本轮新增的触发记录与游标，下一轮会重试，避免漏报
         state["fired"] = fired_before
         save_state(state)
+        if pending_cursors:
+            log("分时信号游标保持不动，下一轮将重新检查并重推")
         if not WEBHOOK:
             log("未配置 Webhook，已回滚触发状态（配置后下一轮会重新提醒）")
         else:

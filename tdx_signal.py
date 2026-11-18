@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+通达信「分时买卖提示」指标的 Python 复现（1 分钟周期）
+=====================================================
+把用户提供的分时副图公式逐根重算，输出买卖信号。纯标准库，无第三方依赖。
+
+设计要点（与通达信屏幕显示的关系）
+----------------------------------
+1) 周期固定 1 分钟。公式里的 EMA(LOW,36) / EMA(HIGH,30) / LLV(L,55) /
+   HHV(H,55) 因此是 36 / 30 / 55 个「分钟」，不是天。
+2) 通达信 EMA(X,N) = SMA(X,N,2) = (2*X + (N-2)*Y') / N，权重是 2/N，
+   **不是** 常见金融 EMA 的 2/(N+1)。这里严格按通达信实现，否则数值对不上。
+3) DYNAINFO(3)/(5)/(6) = 昨收 / 当日最高 / 当日最低。通达信在历史 K 线上
+   也返回「当前」值（未来函数），所以历史箭头会随行情重绘、无法回测。
+   云端要检测「自上次运行以来新出现的信号」，必须使用稳定不重绘的序列，
+   因此这里按因果方式计算：每根 bar 用「截至该分钟的当日累计高低」+ 昨收
+   构造 中线1。信号一旦出现就不会被后续行情抹掉，才能可靠去重、不漏报。
+4) 只取行情接口能给的 320 根跨日 1 分钟 K 线，足够 55 根预热。
+5) 绘图语句（STICKLINE / DRAWICON / DRAWTEXT / COLOR* / LINETHICK / POINTDOT）
+   不参与数值计算；DRAWICON 与 DRAWTEXT 的条件本身就是信号，已逐条实现。
+
+数据源（依次兜底，均为公开行情接口，无鉴权）
+  腾讯 ifzq.gtimg.cn  m1      -> 320 根跨日 1 分钟 OHLC（首选）
+  新浪 quotes.sina.cn scale=1 -> 320 根跨日 1 分钟 OHLC（字段最规范）
+  腾讯 web.ifzq.gtimg.cn 分时  -> 当日每分钟一个价，近似构造 OHLC（降级）
+
+信号清单（买 4 类 + 卖 4 类）
+  买：★买(BB0) / 下单买入(BB) / 准备买入(AA) / 低吸买点
+  卖：★卖(DD0) / 下单卖出(DD) / 准备卖出(CC) / 高抛卖点
+  kind=cross  上穿类，瞬时出现，按「标的|信号|bar 时间戳」去重
+  kind=state  状态类，会连续成立，按「标的|信号|交易日」去重（一天一次）
+"""
+
+import json
+import re
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+CST = timezone(timedelta(hours=8))
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+# 中线1 系数：支撑 = L1 + P1*0.5/8，阻力 = L1 + P1*7/8，
+# 中线1 = (支撑+阻力)/2 = L1 + P1 * (0.0625 + 0.875)/2 = L1 + P1*0.46875
+MID_COEF = 0.46875
+
+
+def log(msg):
+    print(f"[{datetime.now(CST):%H:%M:%S}] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# SECTION: 通达信公式函数
+# ---------------------------------------------------------------------------
+
+def sma(xs, n, m):
+    """通达信 SMA(X,N,M)：Y = (M*X + (N-M)*REF(Y,1)) / N，初值 Y=X[0]"""
+    out = []
+    y = None
+    for x in xs:
+        if x is None:
+            out.append(None)
+            continue
+        y = x if y is None else (m * x + (n - m) * y) / n
+        out.append(y)
+    return out
+
+
+def ema(xs, n):
+    """通达信 EMA(X,N) = SMA(X,N,2)"""
+    return sma(xs, n, 2)
+
+
+def ref(xs, n):
+    """REF(X,N)：N 根前的值，越界返回 None"""
+    return [xs[i - n] if i - n >= 0 else None for i in range(len(xs))]
+
+
+def llv(xs, n):
+    """LLV(X,N)：含当前在内的 N 根最低"""
+    out = []
+    for i in range(len(xs)):
+        w = [x for x in xs[max(0, i - n + 1):i + 1] if x is not None]
+        out.append(min(w) if w else None)
+    return out
+
+
+def hhv(xs, n):
+    """HHV(X,N)：含当前在内的 N 根最高"""
+    out = []
+    for i in range(len(xs)):
+        w = [x for x in xs[max(0, i - n + 1):i + 1] if x is not None]
+        out.append(max(w) if w else None)
+    return out
+
+
+def cross(a, b, n):
+    """CROSS(A,B)：A 上穿 B。a / b 可为常数或等长序列。
+
+    通达信语义：REF(A,1) <= REF(B,1) AND A > B。
+    CROSS(89, 趋势线) 这类写法即「趋势线从 >=89 跌破 89」，本实现同样适用。
+    """
+    seq_a = [a] * n if not isinstance(a, (list, tuple)) else a
+    seq_b = [b] * n if not isinstance(b, (list, tuple)) else b
+    out = []
+    for i in range(n):
+        if i == 0:
+            out.append(False)
+            continue
+        x0, x1 = seq_a[i - 1], seq_a[i]
+        y0, y1 = seq_b[i - 1], seq_b[i]
+        if None in (x0, x1, y0, y1):
+            out.append(False)
+            continue
+        out.append(bool(x0 <= y0 and x1 > y1))
+    return out
+
+
+def filter_sig(xs, n):
+    """FILTER(X,N)：X 成立后，其后 N 根强制不成立"""
+    out = [False] * len(xs)
+    block_until = -1
+    for i, x in enumerate(xs):
+        if i <= block_until:
+            continue
+        if x:
+            out[i] = True
+            block_until = i + n
+    return out
+
+
+def _lt(a, b, default=False):
+    return default if a is None or b is None else a < b
+
+
+def _gt(a, b, default=False):
+    return default if a is None or b is None else a > b
+
+
+# ---------------------------------------------------------------------------
+# SECTION: 行情数据
+# ---------------------------------------------------------------------------
+
+def _f(v):
+    try:
+        return float(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _http_get(url, timeout=10, extra_headers=None):
+    headers = {"User-Agent": UA}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _tencent_m1(code, count=320):
+    """腾讯 1 分钟 K 线：字段顺序 [时间, 开, 收, 高, 低, 量, ...]"""
+    url = ("https://ifzq.gtimg.cn/appstock/app/kline/mkline"
+           "?param=%s,m1,,%d" % (code, count))
+    d = json.loads(_http_get(url).decode("utf-8", "ignore"))
+    arr = (d.get("data", {}).get(code, {}).get("m1") or [])
+    bars = []
+    for row in arr:
+        if len(row) < 5:
+            continue
+        ts = str(row[0]).strip()
+        if len(ts) != 12 or not ts.isdigit():
+            continue
+        o, c, h, l = _f(row[1]), _f(row[2]), _f(row[3]), _f(row[4])
+        if None in (o, c, h, l):
+            continue
+        bars.append({"ts": ts, "date": ts[:8],
+                     "open": o, "high": h, "low": l, "close": c})
+    return bars
+
+
+def _sina_m1(code, count=320):
+    """新浪 1 分钟 K 线：标准 OHLC JSONP，需带 Referer"""
+    url = ("https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_x=/"
+           "CN_MarketDataService.getKLineData?symbol=%s&scale=1&ma=no&datalen=%d"
+           % (code, count))
+    raw = _http_get(url, extra_headers={
+        "Referer": "https://finance.sina.com.cn"
+    }).decode("utf-8", "ignore")
+    m = re.search(r"=\(\[(.*)\]\);", raw, re.S)
+    if not m:
+        return []
+    arr = json.loads("[" + m.group(1) + "]")
+    bars = []
+    for it in arr:
+        ts = re.sub(r"\D", "", str(it.get("day", "")))[:12]
+        if len(ts) != 12:
+            continue
+        o, h = _f(it.get("open")), _f(it.get("high"))
+        l, c = _f(it.get("low")), _f(it.get("close"))
+        if None in (o, c, h, l):
+            continue
+        bars.append({"ts": ts, "date": ts[:8],
+                     "open": o, "high": h, "low": l, "close": c})
+    return bars
+
+
+def _tencent_minute_approx(code, count=320):
+    """降级源：腾讯分时走势（当日每分钟一个价），近似构造 OHLC。
+
+    只有当日数据、且没有分钟内真实高低，精度低于前两个源，仅用于
+    两个 K 线源都不可用时保证链路不中断。
+    """
+    url = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=%s" % code
+    d = json.loads(_http_get(url).decode("utf-8", "ignore"))
+    node = d.get("data", {}).get(code, {}).get("data", {})
+    rows = node.get("data") or []
+    date = re.sub(r"\D", "", str(node.get("date") or ""))[:8]
+    if len(date) != 8:
+        date = datetime.now(CST).strftime("%Y%m%d")
+    bars = []
+    prev = None
+    for row in rows:
+        parts = str(row).split()
+        if len(parts) < 2:
+            continue
+        hhmm, price = parts[0], _f(parts[1])
+        if len(hhmm) != 4 or price is None:
+            continue
+        o = prev if prev is not None else price
+        bars.append({"ts": date + hhmm, "date": date,
+                     "open": o, "close": price,
+                     "high": max(o, price), "low": min(o, price)})
+        prev = price
+    return bars[-count:]
+
+
+def fetch_bars(code, count=320):
+    """依次尝试三个源，返回 (bars, 源名称)。至少 80 根才认为可用（55 根预热 + 余量）"""
+    for fn, label in ((_tencent_m1, "腾讯1分钟K线"),
+                      (_sina_m1, "新浪1分钟K线"),
+                      (_tencent_minute_approx, "腾讯分时(近似)")):
+        try:
+            bars = fn(code, count)
+            if len(bars) >= 80:
+                bars.sort(key=lambda b: b["ts"])
+                return bars, label
+            log(f"{label} 数据不足（{len(bars)} 根），尝试下一个源")
+        except Exception as e:
+            log(f"{label} 获取失败：{type(e).__name__}: {e}")
+    return [], "无"
+
+
+# ---------------------------------------------------------------------------
+# SECTION: 指标与信号
+# ---------------------------------------------------------------------------
+
+def midline_series(bars):
+    """逐 bar 复现 中线1（因果版，信号不会随后续行情重绘）。
+
+    H1 = MAX(昨收, 当日截至当前累计最高)
+    L1 = MIN(昨收, 当日截至当前累计最低)
+    P1 = H1 - L1
+    中线1 = (支撑 + 阻力)/2 = L1 + P1 * 0.46875
+    """
+    days = {}
+    for b in bars:
+        days.setdefault(b["date"], []).append(b)
+    day_list = sorted(days)
+    prev_close = {}
+    for i, day in enumerate(day_list):
+        prev_close[day] = (days[day_list[i - 1]][-1]["close"]
+                           if i > 0 else days[day][0]["open"])
+
+    out = []
+    cur_day = None
+    cum_h = cum_l = None
+    for b in bars:
+        if b["date"] != cur_day:
+            cur_day = b["date"]
+            cum_h, cum_l = b["high"], b["low"]
+        else:
+            cum_h, cum_l = max(cum_h, b["high"]), min(cum_l, b["low"])
+        pc = prev_close[cur_day]
+        h1, l1 = max(pc, cum_h), min(pc, cum_l)
+        out.append(l1 + (h1 - l1) * MID_COEF)
+    return out
+
+
+def _fmt(v, nd=2):
+    return "-" if v is None else f"{v:.{nd}f}"
+
+
+def analyze(bars):
+    """逐根重算指标，返回与 bars 等长的列表，每项含 ts / 数值 / signals。
+
+    signals 为 [{"name","side","kind","detail"}]，空表示该 bar 无信号。
+    """
+    n = len(bars)
+    if n < 60:
+        return []
+
+    high = [b["high"] for b in bars]
+    low = [b["low"] for b in bars]
+    close = [b["close"] for b in bars]
+
+    # A:=EMA(LOW,36); B:=EMA(HIGH,30)
+    A = ema(low, 36)
+    B = ema(high, 30)
+
+    # D:=(EMA(((CLOSE-A)/(B-A))*4,4))*25;  G:=D;  Z:=8
+    ratio = []
+    for i in range(n):
+        den = B[i] - A[i]
+        ratio.append((close[i] - A[i]) / den * 4 if abs(den) > 1e-9 else 0.0)
+    G = [x * 25 for x in ema(ratio, 4)]
+
+    # V11:=3*SMA(RSV55,5,1)-2*SMA(SMA(RSV55,5,1),3,1); 趋势线:=EMA(V11,3)
+    ll, hh = llv(low, 55), hhv(high, 55)
+    rsv = []
+    for i in range(n):
+        den = hh[i] - ll[i]
+        rsv.append((close[i] - ll[i]) / den * 100 if abs(den) > 1e-9 else 50.0)
+    s1 = sma(rsv, 5, 1)
+    s2 = sma(s1, 3, 1)
+    v11 = [3 * s1[i] - 2 * s2[i] for i in range(n)]
+    trend = ema(v11, 3)
+
+    mid = midline_series(bars)
+
+    t1, t2 = ref(trend, 1), ref(trend, 2)
+    g1, g2 = ref(G, 1), ref(G, 2)
+
+    c11, c6, c3, c1, c0 = (cross(trend, x, n) for x in (11, 6, 3, 1, 0))
+    c89, c94, c97, c99, c100 = (cross(x, trend, n) for x in (89, 94, 97, 99, 100))
+
+    filt_buy = filter_sig([t <= 11 for t in trend], 15)
+    filt_sell = filter_sig([t > 89 for t in trend], 15)
+
+    out = []
+    for i, b in enumerate(bars):
+        t, m, c = trend[i], mid[i], close[i]
+        signals = []
+
+        def add(name, side, kind, detail):
+            signals.append({"name": name, "side": side,
+                            "kind": kind, "detail": detail})
+
+        base = f"趋势线 {_fmt(t)}｜现价 {_fmt(c, 3)}｜中线1 {_fmt(m, 3)}"
+
+        # ---------------- 买入 ----------------
+        # BB0:=REF(趋势线,1)<11 AND CROSS(趋势线,11) AND C<中线1  -> ★买
+        if _lt(t1[i], 11) and c11[i] and c < m:
+            add("★买", "buy", "cross", "趋势线上穿 11，" + base)
+
+        # BB1..BB5 -> BB -> 下单买入(BB=1 AND C<中线1)
+        bb1 = _lt(t1[i], 11) and _gt(t1[i], 6) and c11[i]
+        bb2 = _lt(t1[i], 6) and _gt(t1[i], 3) and c6[i]
+        bb3 = _lt(t1[i], 3) and _gt(t1[i], 1) and c3[i]
+        bb4 = _lt(t1[i], 1) and _gt(t1[i], 0) and c1[i]
+        bb5 = _lt(t1[i], 0) and c0[i]
+        if (bb1 or bb2 or bb3 or bb4 or bb5) and c < m:
+            up = next((v for cond, v in ((bb1, 11), (bb2, 6), (bb3, 3),
+                                         (bb4, 1), (bb5, 0)) if cond), "-")
+            add("下单买入", "buy", "cross", f"趋势线上穿 {up} 档，" + base)
+
+        # AA:=趋势线<11 AND FILTER(趋势线<=11,15) AND C<中线1 -> 准备买入
+        if t < 11 and filt_buy[i] and c < m:
+            add("准备买入", "buy", "state", "趋势线低于 11（15 分钟内首次），" + base)
+
+        # 低吸买点: G 由降转升 且 G<8 且 趋势线<8
+        if (g1[i] is not None and g2[i] is not None and G[i] > g1[i]
+                and g1[i] < g2[i] and G[i] < 8 and t < 8):
+            add("低吸买点", "buy", "state",
+                f"G 拐头向上（{_fmt(g1[i])}→{_fmt(G[i])}）且趋势线<8，" + base)
+
+        # ---------------- 卖出 ----------------
+        # DD0:=REF(趋势线,1)>89 AND CROSS(89,趋势线) AND C>中线1 -> ★卖
+        if _gt(t1[i], 89) and c89[i] and c > m:
+            add("★卖", "sell", "cross", "趋势线跌破 89，" + base)
+
+        # DD1..DD5 -> DD -> 下单卖出(DD=1 AND C>中线1)
+        dd1 = _gt(t1[i], 89) and _lt(t1[i], 94) and c89[i]
+        dd2 = _gt(t1[i], 94) and _lt(t1[i], 97) and c94[i]
+        # 原式 DD3 写的是 REF(趋势线,1)>97 AND REF(趋势线,1)>99（疑似应为 <99），
+        # 为忠实复现照抄，实际等价于 REF(趋势线,1)>99
+        dd3 = _gt(t1[i], 97) and _gt(t1[i], 99) and c97[i]
+        dd4 = _gt(t1[i], 99) and _lt(t1[i], 100) and c99[i]
+        dd5 = _gt(t1[i], 100) and c100[i]
+        if (dd1 or dd2 or dd3 or dd4 or dd5) and c > m:
+            dn = next((v for cond, v in ((dd1, 89), (dd2, 94), (dd3, 97),
+                                         (dd4, 99), (dd5, 100)) if cond), "-")
+            add("下单卖出", "sell", "cross", f"趋势线跌破 {dn} 档，" + base)
+
+        # CC:=趋势线>89 AND FILTER(趋势线>89,15) AND C>中线1 -> 准备卖出
+        if t > 89 and filt_sell[i] and c > m:
+            add("准备卖出", "sell", "state", "趋势线高于 89（15 分钟内首次），" + base)
+
+        # 高抛卖点:IF(趋势线>95,50,0)
+        if t > 95:
+            add("高抛卖点", "sell", "state", "趋势线高于 95，" + base)
+
+        out.append({"ts": b["ts"], "date": b["date"],
+                    "hhmm": b["ts"][8:10] + ":" + b["ts"][10:12],
+                    "close": c, "trend": t, "mid": m, "g": G[i],
+                    "signals": signals})
+    return out
+
+
+def scan(code, count=320):
+    """对外入口：返回 (逐 bar 结果列表, 源名称)"""
+    bars, source = fetch_bars(code, count)
+    if not bars:
+        return [], source
+    return analyze(bars), source
