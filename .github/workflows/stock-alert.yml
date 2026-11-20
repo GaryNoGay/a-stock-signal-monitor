@@ -65,7 +65,8 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    # 14:30 选股那轮扫描全市场约 2 分钟，留足余量避免网络抖动超时
+    timeout-minutes: 6
 
     steps:
       - name: 检出代码
