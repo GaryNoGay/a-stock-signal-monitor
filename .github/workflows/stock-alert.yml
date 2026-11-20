@@ -45,6 +45,14 @@ on:
         options:
           - 'false'
           - 'true'
+      picker_force:
+        description: '强制执行全市场选股（忽略14:30时间窗口，用于测试）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -92,6 +100,7 @@ jobs:
           # 选填：全市场日线选股，设 1 开启；仅在 PICKER_TIME（默认14:30）±3 分钟内执行
           PICKER_ENABLED: ${{ secrets.PICKER_ENABLED }}
           PICKER_TIME: ${{ secrets.PICKER_TIME }}
+          PICKER_FORCE: ${{ github.event.inputs.picker_force == 'true' && '1' || '' }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
         run: python3 stock_monitor.py
