@@ -26,6 +26,10 @@
                            留空时使用 DEFAULT_RULES 的默认规则
   SIGNAL_ENABLED     选填  设为 0 时关闭分时指标信号（价格阈值仍照常监控）
   SIGNAL_CODES       选填  只对这些代码算分时信号，逗号分隔；留空=全部标的
+  PICKER_ENABLED     选填  设为 1 开启 14:30 全市场选股（默认关闭）；
+                           只在 14:28-14:33 窗口内执行，其它轮次不跑
+  PICKER_TIME        选填  选股触发时刻（北京时间 HH:MM），默认 14:30
+  PICKER_FORCE       选填  设为 1 时无视时间窗口立即选股（仅调试用）
   STATE_FILE         选填  去重状态文件路径，默认 state.json
   FORCE_RUN          选填  设为 1 时忽略交易时段判断（本地调试用）
 """
@@ -41,6 +45,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import tdx_signal  # 通达信分时买卖提示指标复现（同目录模块）
+import stock_picker  # 通达信日线突破选股（同目录模块）
 
 # SECTION: config
 CST = timezone(timedelta(hours=8))  # 东八区，深交所交易时间基准
@@ -67,6 +72,11 @@ DEFAULT_RULES = "sz123158,宙邦转债,210,160"
 RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
 STATE_FILE = env("STATE_FILE", "state.json")
 FORCE_RUN = env("FORCE_RUN") == "1"
+
+# 全市场选股（日线突破+回踩）：默认关闭，仅在 14:30 那轮执行
+PICKER_ENABLED = env("PICKER_ENABLED") == "1"
+PICKER_TIME = env("PICKER_TIME", "14:30")
+PICKER_FORCE = env("PICKER_FORCE") == "1"
 
 # 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
 # 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
@@ -416,6 +426,50 @@ def check_tdx_signals(rules, state, now):
     return hits, pending, "/".join(dict.fromkeys(sources))
 
 
+# SECTION: 全市场选股（日线突破+回踩）
+def run_picker(now):
+    """按时间窗口决定是否执行全市场选股，返回 (消息行列表, 数据源标签)。
+    仅在 PICKER_ENABLED=1 且（命中 PICKER_TIME 附近 ±3 分钟 或 PICKER_FORCE）时运行。
+    任何异常都吞掉，绝不影响价格阈值与分时信号主线。
+    """
+    if not PICKER_ENABLED and not PICKER_FORCE:
+        return [], ""
+    if not PICKER_FORCE:
+        try:
+            hh, mm = (int(x) for x in PICKER_TIME.split(":"))
+            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if abs((now - target).total_seconds()) > 180:
+                return [], ""      # 不在选股窗口，其它轮次跳过（省额度）
+        except Exception:
+            return [], ""
+    # 非交易时段且非强制 → 跳过（周末/收盘后不空跑选股）
+    if not FORCE_RUN and not PICKER_FORCE:
+        t = now.hour * 100 + now.minute
+        if not (930 <= t <= 1130 or 1300 <= t <= 1500):
+            return [], ""
+
+    log("启动全市场选股（日线突破+回踩，市值50-1000亿，剔除连续三年亏损）…")
+    try:
+        hits, stats = stock_picker.pick()
+    except Exception as e:
+        log(f"全市场选股异常（不影响价格/分时监控）：{type(e).__name__}: {e}")
+        return [], ""
+    log(f"选股完成：{stats.get('after_loss', '?')} 只扫描，命中 {len(hits)} 只")
+
+    if not hits:
+        return ["- **全市场选股**：今日无标的命中突破/回踩条件"], "东财日K线"
+
+    lines = []
+    for h in hits:
+        detail = ("当日放量突破" if h["signal"] == "突破"
+                  else "突破后第 %s 天回踩" % h["days"])
+        lines.append(
+            f"- **选股·{h['signal']}** {h['name']}（{h['code'].upper()}）"
+            f"现价 **{h['price']:.2f}**，突破位 {h['level']:.2f}，{detail}"
+        )
+    return lines, "东财日K线"
+
+
 # SECTION: main
 def main():
     now = datetime.now(CST)
@@ -484,6 +538,14 @@ def main():
         pending_cursors = {}
         state["fired"] = fired_before  # 避免留下「已标记却没推送」的半个状态
 
+    # 全市场选股（仅 14:30 那轮；结果并入同一条钉钉消息）
+    picker_source = ""
+    try:
+        picker_lines, picker_source = run_picker(now)
+        hits.extend(picker_lines)
+    except Exception as e:
+        log(f"选股异常（不影响其它信号）：{type(e).__name__}: {e}")
+
     if not hits:
         log("本轮无触发条件")
         state["sig_cursor"].update(pending_cursors)
@@ -492,6 +554,8 @@ def main():
 
     # 多条触发合并成一条消息发送：既省钉钉每月额度，也避开 20 条/分钟限流
     src_label = source + (f"＋{sig_source}" if sig_source else "")
+    if picker_source:
+        src_label += f"＋{picker_source}"
     text = (f"### {KEYWORD}\n\n"
             + "\n".join(hits)
             + f"\n\n> 数据源：{src_label}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")

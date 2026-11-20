@@ -1,13 +1,15 @@
-name: 宙邦转债监控（价格阈值 + 分时买卖指标）
+name: 宙邦转债监控（价格阈值 + 分时买卖 + 14:30选股）
 
 # 放到仓库的 .github/workflows/ 目录下，文件名保持 .yml 后缀。
 # 必须提交到默认分支（通常是 main），定时任务才会生效。
 #
-# 每轮同时跑两路检查（详见 tdx_signal.py / 部署说明.md）：
+# 每轮同时跑多路检查（详见 tdx_signal.py / stock_picker.py / 部署说明.md）：
 #   1) 价格阈值 210 / 160
 #   2) 通达信分时买卖提示指标，逐根回放 320 根 1 分钟 K 线，
 #      补算自上次运行以来新增分钟里出现的 8 类买卖信号
-# 分时信号需要同目录的 tdx_signal.py，检出代码时一并带下来。
+#   3) 全市场日线突破选股（仅 14:30 那轮，PICKER_ENABLED=1 时），
+#      市值 50-1000 亿、剔除 ST/科创/北证/连续三年亏损
+# 分时/选股模块需同目录的 tdx_signal.py、stock_picker.py，检出时一并带下来。
 
 on:
   # 推送代码后自动跑一次常规检查；部署验证请用下面的 Run workflow + force_run=true
@@ -87,6 +89,9 @@ jobs:
           # 选填：分时指标信号默认开启；不建这两条 Secret 即用内置默认值
           SIGNAL_ENABLED: ${{ secrets.SIGNAL_ENABLED }}
           SIGNAL_CODES: ${{ secrets.SIGNAL_CODES }}
+          # 选填：全市场日线选股，设 1 开启；仅在 PICKER_TIME（默认14:30）±3 分钟内执行
+          PICKER_ENABLED: ${{ secrets.PICKER_ENABLED }}
+          PICKER_TIME: ${{ secrets.PICKER_TIME }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
         run: python3 stock_monitor.py

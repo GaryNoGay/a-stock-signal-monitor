@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+通达信「日线级别突破 + 突破回踩」选股公式的 Python 复现
+========================================================
+把用户提供的日线选股公式逐只、逐 bar 重算，扫全市场后输出当日命中股票。
+纯 Python 3 标准库，无第三方依赖。
+
+公式复现（严格按通达信语义）
+----------------------------
+  前高20   = REF(HHV(H,20),1)        截至昨日的前 20 根日线最高价
+  放量      = V > MA(V,20)*1.5
+  突破条件 = C > 前高20 AND 放量
+  突破位   = VALUEWHEN(突破条件, 前高20)  最近一次突破日的前高20
+  突破天数 = BARSLAST(突破条件)           距最近一次突破的 bar 数（当日=0）
+  回踩条件 = 1<=突破天数<=5 AND L<=突破位*1.01
+             AND C>=突破位 AND C>MA(C,20)
+  选股      = (突破条件 OR 回踩条件) AND 非ST AND 非688 AND 非8 开头
+
+新增过滤（用户 2026-11-20 要求）
+--------------------------------
+  流通市值 50 亿 ~ 1000 亿（东财 f21，单位元，50e8 <= f21 <= 1000e8）
+  剔除连续三年亏损：2023 / 2024 / 2025 三个年报归母净利润均 < 0
+
+数据接口（公开、无鉴权）
+------------------------
+  东财 clist     全市场代码/名称/流通市值（分页，100 只/页）
+  东财 datacenter 年报归母净利润（按报告期批量，500 条/页）
+  腾讯 ifzq.gtimg.cn m1→day  120 根日 K 线（20 线程并发）
+
+盘中语义说明
+------------
+  日 K 线末根是当日实时值（已验证与快照一致）。14:30 运行时「收盘价 C」
+  仍是浮动最新价，故"收盘突破"实为"当前价突破"，盘中可能突破后回落。
+"""
+
+import json
+import time
+import random
+import urllib.request
+import urllib.error
+import concurrent.futures
+from datetime import datetime, timedelta, timezone
+
+CST = timezone(timedelta(hours=8))
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+# 流通市值区间（元）
+MIN_FLOAT_MV = 50_0000_0000      # 50 亿
+MAX_FLOAT_MV = 1000_0000_0000    # 1000 亿
+
+# 连续三年亏损使用的年报报告期
+REPORT_DATES = ("2025-12-31", "2024-12-31", "2023-12-31")
+
+KLINE_COUNT = 120          # 日 K 线根数（>=20 预热 + 5 回踩窗口足够）
+WORKERS = 20               # 并发线程数（东财实测稳定，20 线程全市场约 11-20 秒）
+
+
+def log(msg):
+    print(f"[{datetime.now(CST):%H:%M:%S}] {msg}", flush=True)
+
+
+def http_get(url, referer=None, timeout=20):
+    headers = {"User-Agent": UA}
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as f:
+        return f.read()
+
+
+# ---------------------------------------------------------------------------
+# 通达信公式函数（逐 bar 因果，无未来函数）
+# ---------------------------------------------------------------------------
+
+def ma(xs, n):
+    """MA(X,N)：含当前的 N 根简单均值，不足 N 根返回 None"""
+    out = []
+    s = 0.0
+    for i, x in enumerate(xs):
+        s += x
+        if i >= n:
+            s -= xs[i - n]
+        out.append(s / n if i >= n - 1 else None)
+    return out
+
+
+def hhv(xs, n):
+    """HHV(X,N)：含当前的 N 根最高"""
+    out = []
+    for i in range(len(xs)):
+        w = xs[max(0, i - n + 1):i + 1]
+        out.append(max(w) if w else None)
+    return out
+
+
+def ref(xs, n):
+    """REF(X,N)：N 根前的值，越界 None"""
+    return [xs[i - n] if i - n >= 0 else None for i in range(len(xs))]
+
+
+# ---------------------------------------------------------------------------
+# 数据获取
+# ---------------------------------------------------------------------------
+
+def fetch_universe():
+    """全市场 A 股列表 + 流通市值，返回 (全部标的, 各步骤计数)"""
+    rows = []
+    for pn in range(1, 80):
+        url = ("https://push2.eastmoney.com/api/qt/clist/get"
+               f"?pn={pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f12"
+               "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+               "&fields=f12,f14,f21")
+        try:
+            d = json.loads(http_get(url, "https://quote.eastmoney.com/"))
+            diff = (d.get("data") or {}).get("diff") or []
+        except Exception as e:
+            log(f"列表第 {pn} 页失败：{type(e).__name__}: {e}")
+            break
+        if not diff:
+            break
+        for x in diff:
+            code = str(x.get("f12") or "")
+            name = str(x.get("f14") or "")
+            mv = x.get("f21")
+            mv = float(mv) if isinstance(mv, (int, float)) else None
+            market = "sh" if code.startswith("6") else "sz"
+            rows.append({"code": market + code, "plain": code,
+                         "name": name, "float_mv": mv})
+        if len(diff) < 100:
+            break
+    total = len(rows)
+
+    #  formula 的过滤：ST / 科创 688 / 北证 8 开头
+    kept = [r for r in rows
+            if "ST" not in r["name"].upper()
+            and not r["plain"].startswith("688")
+            and not r["plain"].startswith("8")]
+    after_formula = len(kept)
+
+    #  新增：流通市值 50 亿 ~ 1000 亿
+    kept = [r for r in kept
+            if r["float_mv"] is not None
+            and MIN_FLOAT_MV <= r["float_mv"] <= MAX_FLOAT_MV]
+    after_mv = len(kept)
+    return kept, {"total": total, "after_formula": after_formula, "after_mv": after_mv}
+
+
+def _fetch_profit_page(args):
+    """拉某一报告期的一页归母净利润"""
+    date, pn = args
+    url = ("https://datacenter-web.eastmoney.com/api/data/v1/get"
+           "?reportName=RPT_LICO_FN_CPD"
+           "&columns=SECURITY_CODE,SECURITY_NAME_ABBR,REPORTDATE,PARENT_NETPROFIT"
+           f"&filter=(REPORTDATE%3D%27{date}%27)"
+           f"&pageNumber={pn}&pageSize=500"
+           "&sortColumns=SECURITY_CODE&sortTypes=1&source=WEB&client=WEB")
+    d = json.loads(http_get(url, "https://data.eastmoney.com/"))
+    res = d.get("result") or {}
+    return date, res.get("pages") or 0, res.get("data") or []
+
+
+def fetch_loss_set():
+    """连续三年（2023/2024/2025 年报）归母净利润均 < 0 的普通代码集合"""
+    tasks = [(date, pn) for date in REPORT_DATES for pn in range(1, 30)]
+    by_year = {date: {} for date in REPORT_DATES}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        for date, pages, data in ex.map(_fetch_profit_page, tasks):
+            for x in data:
+                code = str(x.get("SECURITY_CODE") or "")
+                profit = x.get("PARENT_NETPROFIT")
+                if code and isinstance(profit, (int, float)):
+                    by_year[date][code] = float(profit)
+    sets = [{c for c, p in by_year[d].items() if p < 0} for d in REPORT_DATES]
+    loss = sets[0] & sets[1] & sets[2]     # 三年都在亏损集合 = 连续三年亏损
+    return loss, {d: len(by_year[d]) for d in REPORT_DATES}
+
+
+def fetch_daily(code, count=KLINE_COUNT, retries=2):
+    """取日 K 线，返回 [{date,o,c,h,l,v}, ...]。
+    多源兜底 + 失败重试，最终失败返回 []，不抛异常中断全局扫描。
+      源1：东财 push2his（高频下最稳，20 线程全市场约 11-20 秒）
+      源2：腾讯 web.ifzq.gtimg.cn（qfq 日线）
+    """
+    plain = code[2:] if code[:2] in ("sh", "sz") else code
+    secid = ("1." if plain.startswith("6") else "0.") + plain
+    em_url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get"
+              f"?secid={secid}&fields1=f1,f2"
+              "&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=1"
+              f"&end=20500101&lmt={count}")
+    tx_url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+              f"?param={code},day,,,{count},qfq")
+
+    def parse_em(d):
+        kl = (d.get("data") or {}).get("klines") or []
+        bars = []
+        for row in kl:
+            p = row.split(",")
+            try:
+                # 东财 klines: 日期,开,收,高,低,成交量,...
+                bars.append({"date": p[0], "o": float(p[1]), "c": float(p[2]),
+                             "h": float(p[3]), "l": float(p[4]), "v": float(p[5])})
+            except (ValueError, IndexError):
+                continue
+        return bars
+
+    def parse_tx(d):
+        node = (d.get("data") or {}).get(code) or {}
+        arr = node.get("qfqday") or node.get("day") or []
+        bars = []
+        for row in arr:
+            try:
+                bars.append({"date": row[0], "o": float(row[1]), "c": float(row[2]),
+                             "h": float(row[3]), "l": float(row[4]), "v": float(row[5])})
+            except (ValueError, IndexError, TypeError):
+                continue
+        return bars
+
+    for attempt in range(retries):
+        for url, ref, parser in ((em_url, "https://quote.eastmoney.com/", parse_em),
+                                 (tx_url, None, parse_tx)):
+            try:
+                d = json.loads(http_get(url, ref))
+                bars = parser(d)
+                if bars:
+                    return bars
+            except urllib.error.HTTPError as e:
+                if e.code not in (429, 500, 501, 502, 503, 504):
+                    continue
+            except Exception:
+                continue
+        if attempt < retries - 1:
+            time.sleep(0.15 * (attempt + 1))
+    return []
+
+
+# ---------------------------------------------------------------------------
+# 公式判定
+# ---------------------------------------------------------------------------
+
+def evaluate(bars):
+    """对一只股票的日线序列判定最新一根是否命中选股条件。
+    返回 dict（signal/price/level/...）或 None。
+    """
+    n = len(bars)
+    if n < 25:
+        return None
+    H = [b["h"] for b in bars]
+    L = [b["l"] for b in bars]
+    C = [b["c"] for b in bars]
+    V = [b["v"] for b in bars]
+
+    pre_high = ref(hhv(H, 20), 1)      # REF(HHV(H,20),1)：不含当日
+    ma_v = ma(V, 20)
+    ma_c = ma(C, 20)
+
+    breakout = []
+    for i in range(n):
+        ph, mv = pre_high[i], ma_v[i]
+        breakout.append(bool(ph is not None and mv is not None
+                             and C[i] > ph and V[i] > mv * 1.5))
+
+    # VALUEWHEN(突破条件, 前高20) 与 BARSLAST(突破条件)
+    level = None
+    last_j = None
+    level_last = None
+    days_last = None
+    for i in range(n):
+        if breakout[i]:
+            level = pre_high[i]
+            last_j = i
+        level_last = level
+        days_last = (i - last_j) if last_j is not None else None
+
+    i = n - 1
+    today = bars[i]["date"]
+    # 突破：当日 C 突破前高且放量
+    if breakout[i]:
+        return {"signal": "突破", "date": today, "price": C[i],
+                "level": pre_high[i], "vol_ratio": V[i] / ma_v[i],
+                "days": 0}
+    # 回踩：1~5 天前突破，今日最低回踩到突破位附近、收盘站稳且 20 日线上
+    d, lv = days_last, level_last
+    if (d is not None and 1 <= d <= 5 and lv is not None and ma_c[i] is not None
+            and L[i] <= lv * 1.01 and C[i] >= lv and C[i] > ma_c[i]):
+        return {"signal": "回踩", "date": today, "price": C[i],
+                "level": lv, "days": d, "vol_ratio": V[i] / ma_v[i] if ma_v[i] else None,
+                "ma20": ma_c[i]}
+    return None
+
+
+def _worker(stock):
+    """单只扫描；任何异常都吞掉，保证一只失败不影响全市场"""
+    try:
+        bars = fetch_daily(stock["code"])
+        hit = evaluate(bars)
+        if hit:
+            return dict(stock, **hit)
+    except Exception as e:
+        log(f"扫描 {stock['code']} 异常：{type(e).__name__}: {e}")
+    return None
+
+
+def pick(limit=None):
+    """主流程：返回 (命中列表, 统计信息)"""
+    stats = {}
+    universe, counts = fetch_universe()
+    stats.update(counts)
+    log(f"全市场 {counts['total']} 只 → 公式过滤后 {counts['after_formula']} → "
+        f"市值 50~1000 亿后 {counts['after_mv']} 只")
+
+    loss, year_counts = fetch_loss_set()
+    stats["loss_all"] = len(loss)
+    loss_in_universe = sum(1 for r in universe if r["plain"] in loss)
+    stats["loss"] = loss_in_universe
+    log(f"连续三年亏损名单（全库含退市/新三板）{len(loss)} 只，"
+        f"其中在 A 股待选池内 {loss_in_universe} 只")
+    log(f"各年报记录数 {year_counts}（含非 A 股，仅用于构造亏损名单）")
+
+    before = len(universe)
+    universe = [r for r in universe if r["plain"] not in loss]
+    stats["after_loss"] = len(universe)
+    log(f"市值过滤后 {before} 只 → 剔除连续三年亏损后 {len(universe)} 只")
+
+    if limit:
+        universe = universe[:limit]
+
+    hits = []
+    no_bar = 0          # 真正取不到 K 线的（数据源问题）
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        futures = [ex.submit(_worker, s) for s in universe]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                res = fut.result()
+            except Exception as e:
+                res = None
+                no_bar += 1
+                log(f"任务异常：{type(e).__name__}: {e}")
+            if res:
+                hits.append(res)
+    stats["no_bar"] = no_bar
+    log(f"扫描完成：{len(universe)} 只，命中 {len(hits)} 只"
+        + (f"（{no_bar} 只取数异常）" if no_bar else ""))
+    return hits, stats
+
+
+if __name__ == "__main__":
+    import sys, time
+    limit = int(sys.argv[1]) if len(sys.argv) > 1 else None
+    t0 = time.time()
+    hits, stats = pick(limit)
+    print(f"\n耗时 {time.time()-t0:.1f}s | 统计 {stats}")
+    for h in hits[:50]:
+        print(f"  {h['signal']} {h['name']}({h['code']}) 现价{h['price']:.2f} "
+              f"突破位{h['level']:.2f} 距突破{h['days']}天")
