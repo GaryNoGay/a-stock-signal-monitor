@@ -57,10 +57,14 @@ on:
 permissions:
   contents: read
 
-# 上一次还没跑完就跳过本次，避免并发写坏状态文件
+# 同一时刻只跑一轮，避免并发写坏状态文件。
+# queue: max（GitHub 较新特性）：后续轮次排队等待而不是被新触发的轮次顶掉。
+# 这样即使 14:30 选股那轮异常拖慢，14:35/14:40 的股价与买卖提醒也会依次执行，
+# 不会因默认 queue:single 只保留一个 pending 而被取消。正常情况不排队，不影响额度。
 concurrency:
   group: stock-monitor
   cancel-in-progress: false
+  queue: max
 
 jobs:
   monitor:
