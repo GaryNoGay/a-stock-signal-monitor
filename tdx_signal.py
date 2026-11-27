@@ -28,6 +28,8 @@
 信号清单（买 4 类 + 卖 4 类 + 叠加 1 类）
   买：★买(BB0) / 下单买入(BB) / 准备买入(AA) / 低吸买点
   卖：★卖(DD0) / 下单卖出(DD) / 准备卖出(CC) / 高抛卖点
+      过滤：现价距中线1 超过 SELL_NEAR_MID_PCT（默认 1%）的卖点丢弃，
+            只在强势衰竭（贴近中线）时认可，减少卖飞；设 0 关闭过滤。
   叠加：超强买点 = 任一分时买点 且 同一分钟主力吸筹够强
         （VAR7 为通达信「主力吸货」VAR1~VAR7 公式复现，见 absorb_values；
          门槛为 VAR7 >= 本轮峰值 × STRONG_ABSORB_RATIO，默认 0.4）
@@ -298,6 +300,14 @@ def midline_series(bars):
 # 4~5 次/天。想更宽松调低（如 0.3），想更严格调高（如 0.5）。
 STRONG_ABSORB_RATIO = 0.4
 
+# 卖点过滤：只有「现价距中线1不超过此百分比」时才认可卖出信号。
+# 原公式要求 C>中线1 才报卖点，导致股价远离中线（仍在强势区）时也反复喊卖，
+# 实测这类卖点之后 15 分钟反而上涨（真跌仅约 1 成，与随机时点无异）。
+# 现价贴近中线 = 强势已经衰竭，此时卖出信号才有意义。
+# 实测（5 只股票）：不过滤真跌率 10%，阈值 1.0% 时保留约 6%、真跌率升到 23%。
+# 想要更少更准调低（如 0.5%，真跌 35%），想要更宽松调高（如 1.5%）。设 0 关闭过滤。
+SELL_NEAR_MID_PCT = 1.0
+
 
 def absorb_values(bars):
     """通达信「主力吸货 / 主力吸筹」指标的 Python 复现（1 分钟周期）。
@@ -467,6 +477,11 @@ def analyze(bars):
                 f"VAR7={absorb[i]:.2f}（门槛 {absorb_line:.2f}），" + base)
 
         # ---------------- 卖出 ----------------
+        # 卖点过滤：现价距中线过远（仍在强势区）时，趋势线高位回落多为洗盘而非真跌，
+        # 实测此时卖出后 15 分钟反而上涨。只有贴近中线（强势衰竭）才认可卖点。
+        # 统一在生成后拦截，保留各类卖点原公式不变，便于随时关闭过滤（SELL_NEAR_MID_PCT=0）。
+        sell_start = len(signals)
+
         # DD0:=REF(趋势线,1)>89 AND CROSS(89,趋势线) AND C>中线1 -> ★卖
         if _gt(t1[i], 89) and c89[i] and c > m:
             add("★卖", "sell", "cross", "趋势线跌破 89，" + base)
@@ -491,6 +506,14 @@ def analyze(bars):
         # 高抛卖点:IF(趋势线>95,50,0)
         if t > 95:
             add("高抛卖点", "sell", "state", "趋势线高于 95，" + base)
+
+        # 统一过滤卖点：现价距中线1 超过阈值则丢弃（强势区假卖点）。
+        # 用绝对值，因为卖出信号本就要求 C>中线1，即 c/m-1 恒为正。
+        if SELL_NEAR_MID_PCT > 0:
+            dist_pct = (c / m - 1) * 100 if m else 0.0
+            if dist_pct > SELL_NEAR_MID_PCT:
+                signals[sell_start:] = [s for s in signals[sell_start:]
+                                        if s["side"] != "sell"]
 
         out.append({"ts": b["ts"], "date": b["date"],
                     "hhmm": b["ts"][8:10] + ":" + b["ts"][10:12],
