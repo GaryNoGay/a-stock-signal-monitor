@@ -113,6 +113,7 @@ jobs:
           # 选填：选股连续入选自动加入监控（默认开启，连续 3 日）
           AUTO_ADD_ENABLED: ${{ secrets.AUTO_ADD_ENABLED }}
           AUTO_ADD_DAYS: ${{ secrets.AUTO_ADD_DAYS }}
+          AUTO_ADD_MAX: ${{ secrets.AUTO_ADD_MAX }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
         run: python3 stock_monitor.py

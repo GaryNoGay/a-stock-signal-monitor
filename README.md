@@ -13,7 +13,9 @@
 > 就缩短到 15 日、再超标到 10 日（最低 10 日），压力/支撑各自独立选窗口；
 > 参数在 `LEVEL_LOOKBACK` / `LEVEL_DEVIATION_MAX` / `LEVEL_TIME` 调整，设 `LEVEL_ENABLED=0` 关闭。
 > 新增**选股连续入选自动加监控**：某票连续 3 日入选选股结果即自动加入监控（只盯分时信号），
-> 天数在 `AUTO_ADD_DAYS` 调整。这两项数据存 state.json 靠 Actions cache 跨日保留，无需改云端 Secret。
+> 天数在 `AUTO_ADD_DAYS` 调整。**自动加入最多 `AUTO_ADD_MAX` 只（默认 5）**，满了自动替换最早加入的，
+> 手动配置的标的不参与、不会被替换；设 0 不限。这两项数据存 state.json 靠 Actions cache 跨日保留，
+> 无需改云端 Secret。
 > 仓库名沿用历史，不影响功能。下方部分早期示例仍以宙邦转债举例，仅作格式/原理说明，实际以本块和云端 `STOCK_RULES` 为准。
 
 私有仓库。GitHub Actions 在深交所交易时段每 5 分钟检查一次，信号合并在同一条钉钉消息里推送：

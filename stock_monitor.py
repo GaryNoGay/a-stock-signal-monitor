@@ -40,6 +40,8 @@
   LEVEL_FORCE        选填  设为 1 时无视时间窗口立即计算（仅调试用）
   LEVEL_LOOKBACK     选填  压力支撑回看交易日数，默认 20（近20日最高/最低价）
   AUTO_ADD_DAYS      选填  选股连续入选多少日后自动加入监控，默认 3；设 0 关闭
+  AUTO_ADD_MAX       选填  自动加入监控的标的上限，默认 5；满了替换最早加入的，
+                           手动配置的标的不参与替换；设 0 不限
   AUTO_ADD_ENABLED   选填  设为 0 关闭自动加入监控，默认开启
   STATE_FILE         选填  去重状态文件路径，默认 state.json
   FORCE_RUN          选填  设为 1 时忽略交易时段判断（本地调试用）
@@ -51,6 +53,7 @@
   当日动态上下限（价格检查优先用它，无则沿用静态阈值）。
   每天选股结果记入 state，某只票连续 AUTO_ADD_DAYS 日入选后自动加入
   监控队列（只盯分时信号，不设静态阈值），压力支撑到位后下次算阈值时会自动带上它。
+  自动加入最多 AUTO_ADD_MAX 只（默认5），满了替换最早加入的；手动配置的标的不被替换。
   这些数据都存在 state.json 里靠 Actions cache 跨轮跨日保留，无需改云端 Secret。
 """
 
@@ -135,6 +138,7 @@ def _level_windows():
 # 选股连续入选自动加入监控
 AUTO_ADD_ENABLED = env("AUTO_ADD_ENABLED", "1") != "0"
 AUTO_ADD_DAYS = _env_int("AUTO_ADD_DAYS", 3)
+AUTO_ADD_MAX = _env_int("AUTO_ADD_MAX", 5)   # 自动加入的标的上限，0=不限；满了替换最早加入的（手动配置的不动）
 
 # 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
 # 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
@@ -623,15 +627,47 @@ def run_auto_add(hits, state, now):
     state["last_pick_date"] = today
 
     # 连续达标 → 自动加入监控（只盯分时信号）
+    # 数量封顶 AUTO_ADD_MAX，满了就替换最早加入的；手动配置的标的不参与、不被替换
     added = []
     auto = state["auto_watch"]
+    manual_codes = {r["code"] for r in load_rules(RULES_RAW)}
+
+    # 已被手动配置接管的票，从自动列表移除，不占自动名额
+    for code in list(auto):
+        if code in manual_codes:
+            log(f"自动监控 {code} 已由手动规则配置，从自动列表移除")
+            auto.pop(code, None)
+
     for code, rec in streak.items():
         if rec.get("days", 0) < AUTO_ADD_DAYS or code in auto:
             continue
+        if code in manual_codes:
+            continue                      # 手动已在监控，无需自动加入
+
+        replaced = ""
+        if AUTO_ADD_MAX > 0 and len(auto) >= AUTO_ADD_MAX:
+            # 按（加入日期, 插入顺序）找最早的；手动标的绝不参与替换
+            candidates = [(info.get("added", ""), i, c)
+                          for i, (c, info) in enumerate(auto.items())
+                          if c not in manual_codes]
+            if not candidates:
+                log(f"{code} 达标但自动列表全为手动标的，跳过加入")
+                continue
+            _, _, old_code = min(candidates)
+            replaced = auto[old_code].get("name", old_code)
+            auto.pop(old_code, None)
+            log(f"自动监控已满（上限 {AUTO_ADD_MAX}），替换最早加入的 "
+                f"{replaced}({old_code})")
+
         auto[code] = {"name": rec.get("name", code), "added": today}
-        added.append(f"- **自动加入监控** {rec.get('name', code)}（{code.upper()}）"
-                     f"连续 {rec['days']} 日入选，已纳入分时买卖信号监控")
-        log(f"自动加入监控：{rec.get('name', code)}({code}) 连续 {rec['days']} 日入选")
+        name = rec.get("name", code)
+        msg = (f"- **自动加入监控** {name}（{code.upper()}）"
+               f"连续 {rec['days']} 日入选，已纳入分时买卖信号监控")
+        if replaced:
+            msg += f"；替换最早加入的 {replaced}"
+        added.append(msg)
+        log(f"自动加入监控：{name}({code}) 连续 {rec['days']} 日入选"
+            + (f"，替换 {replaced}" if replaced else ""))
     return added
 
 
