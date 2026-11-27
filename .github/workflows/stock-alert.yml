@@ -106,6 +106,13 @@ jobs:
           PICKER_ENABLED: ${{ secrets.PICKER_ENABLED }}
           PICKER_TIME: ${{ secrets.PICKER_TIME }}
           PICKER_FORCE: ${{ github.event.inputs.picker_force == 'true' && '1' || '' }}
+          # 选填：14:45 压力支撑位（默认开启，设 0 关闭；可作为当日价格上下限）
+          LEVEL_ENABLED: ${{ secrets.LEVEL_ENABLED }}
+          LEVEL_TIME: ${{ secrets.LEVEL_TIME }}
+          LEVEL_LOOKBACK: ${{ secrets.LEVEL_LOOKBACK }}
+          # 选填：选股连续入选自动加入监控（默认开启，连续 3 日）
+          AUTO_ADD_ENABLED: ${{ secrets.AUTO_ADD_ENABLED }}
+          AUTO_ADD_DAYS: ${{ secrets.AUTO_ADD_DAYS }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
         run: python3 stock_monitor.py

@@ -34,8 +34,22 @@
                            只在 14:28-14:33 窗口内执行，其它轮次不跑
   PICKER_TIME        选填  选股触发时刻（北京时间 HH:MM），默认 14:30
   PICKER_FORCE       选填  设为 1 时无视时间窗口立即选股（仅调试用）
+  LEVEL_ENABLED      选填  设为 0 关闭 14:45 压力支撑位计算（默认开启）；
+                           只在 LEVEL_TIME 附近 ±3 分钟窗口内执行
+  LEVEL_TIME         选填  压力支撑计算时刻，默认 14:45
+  LEVEL_FORCE        选填  设为 1 时无视时间窗口立即计算（仅调试用）
+  LEVEL_LOOKBACK     选填  压力支撑回看交易日数，默认 20（近20日最高/最低价）
+  AUTO_ADD_DAYS      选填  选股连续入选多少日后自动加入监控，默认 3；设 0 关闭
+  AUTO_ADD_ENABLED   选填  设为 0 关闭自动加入监控，默认开启
   STATE_FILE         选填  去重状态文件路径，默认 state.json
   FORCE_RUN          选填  设为 1 时忽略交易时段判断（本地调试用）
+
+压力支撑位与自动加监控（2026-11-27 新增）：
+  每天 LEVEL_TIME（默认14:45）用近 20 个交易日的最高/最低价算出每只监控标的的
+  压力位/支撑位，写入 state 作为当日动态上下限（价格检查优先用它，无则沿用规则里的
+  静态阈值）。每天选股结果记入 state，某只票连续 AUTO_ADD_DAYS 日入选后自动加入
+  监控队列（只盯分时信号，不设静态阈值），压力支撑到位后下次算阈值时会自动带上它。
+  这些数据都存在 state.json 里靠 Actions cache 跨轮跨日保留，无需改云端 Secret。
 """
 
 import base64
@@ -88,6 +102,24 @@ FORCE_RUN = env("FORCE_RUN") == "1"
 PICKER_ENABLED = env("PICKER_ENABLED") == "1"
 PICKER_TIME = env("PICKER_TIME", "14:30")
 PICKER_FORCE = env("PICKER_FORCE") == "1"
+
+# 压力/支撑位计算：默认开启，仅在 14:45 那轮执行（显式设 0 才关闭）
+LEVEL_ENABLED = env("LEVEL_ENABLED", "1") != "0"
+LEVEL_TIME = env("LEVEL_TIME", "14:45")
+LEVEL_FORCE = env("LEVEL_FORCE") == "1"
+def _env_int(name, default):
+    """读取整数型环境变量，非法值回退默认值"""
+    try:
+        return int(float(env(name, str(default))))
+    except (ValueError, TypeError):
+        return default
+
+
+LEVEL_LOOKBACK = _env_int("LEVEL_LOOKBACK", 20)  # 近 N 个交易日
+
+# 选股连续入选自动加入监控
+AUTO_ADD_ENABLED = env("AUTO_ADD_ENABLED", "1") != "0"
+AUTO_ADD_DAYS = _env_int("AUTO_ADD_DAYS", 3)
 
 # 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
 # 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
@@ -281,15 +313,26 @@ def load_state():
         state = {}
 
     cursors = state.get("sig_cursor")
+    # 以下三个字段需要跨日保留：选股连续天数、自动加入的标的、今日已记录阈值
+    streak = state.get("pick_streak")
+    auto = state.get("auto_watch")
+    last_pick_date = state.get("last_pick_date")
     if state.get("date") != today:
         if state.get("date"):
-            log(f"日期滚动 {state.get('date')} -> {today}，清空已触发记录")
-        state = {"date": today, "fired": {}, "sig_cursor": cursors or {}}
+            log(f"日期滚动 {state.get('date')} -> {today}，清空已触发记录与当日动态阈值")
+        state = {
+            "date": today,
+            "fired": {},
+            "sig_cursor": cursors or {},
+            "pick_streak": streak or {},
+            "auto_watch": auto or {},
+            "last_pick_date": last_pick_date or "",
+            "dyn_levels": {},   # 当日压力/支撑阈值，跨日作废
+        }
     state.setdefault("date", today)
-    if not isinstance(state.get("sig_cursor"), dict):
-        state["sig_cursor"] = {}
-    if not isinstance(state.get("fired"), dict):
-        state["fired"] = {}
+    for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels"):
+        if not isinstance(state.get(key), dict):
+            state[key] = {}
     return state
 
 
@@ -438,10 +481,122 @@ def check_tdx_signals(rules, state, now):
 
 
 # SECTION: 全市场选股（日线突破+回踩）
-def run_picker(now):
+def calc_support_resistance(rules, now):
+    """计算每只监控标的的短期压力位/支撑位（近 N 个交易日最高价/最低价）。
+
+    返回 {code: {"name":..., "high":..., "low":...}}，失败标的自动跳过。
+    用 stock_picker.fetch_daily 拿日K，与选股共用数据源和解析，避免重复实现。
+    """
+    today = now.strftime("%Y-%m-%d")
+    levels = {}
+    if not rules:
+        return levels
+    for r in rules:
+        code = r["code"]
+        try:
+            bars = stock_picker.fetch_daily(code, count=LEVEL_LOOKBACK + 5)
+            # 排除今天未收盘那根（盘中最高最低会随行情变化，不稳定），
+            # 只用已收盘的交易日；至少留 LEVEL_LOOKBACK 根，不足则全用。
+            closed = [b for b in bars if b.get("date", "") < today]
+            window = closed[-LEVEL_LOOKBACK:] if closed else bars[-LEVEL_LOOKBACK:]
+            if not window:
+                log(f"  {code} 无日K数据，跳过压力支撑计算")
+                continue
+            high = max(b["h"] for b in window)
+            low = min(b["l"] for b in window)
+            levels[code] = {"name": r["name"], "high": round(high, 3),
+                            "low": round(low, 3), "days": len(window)}
+            log(f"  {r['name']}({code}) 近{len(window)}日 压力 {high:.2f} 支撑 {low:.2f}")
+        except Exception as e:
+            log(f"  {code} 压力支撑计算异常（跳过）：{type(e).__name__}: {e}")
+    return levels
+
+
+def run_levels(rules, state, now):
+    """按时间窗口计算压力/支撑，写入 state 作为当日动态价格上下限。
+    返回 (消息行列表, 数据源标签)。异常吞掉，不影响主线。
+    """
+    if not LEVEL_ENABLED and not LEVEL_FORCE:
+        return [], ""
+    if not LEVEL_FORCE:
+        try:
+            hh, mm = (int(x) for x in LEVEL_TIME.split(":"))
+            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if abs((now - target).total_seconds()) > 180:
+                return [], ""
+        except Exception:
+            return [], ""
+
+    log(f"计算 {len(rules)} 只标的的短期压力位/支撑位（近 {LEVEL_LOOKBACK} 个交易日）…")
+    try:
+        levels = calc_support_resistance(rules, now)
+    except Exception as e:
+        log(f"压力支撑计算异常（不影响其它信号）：{type(e).__name__}: {e}")
+        return [], ""
+    if not levels:
+        return ["- **压力支撑位**：本次未算出任何标的的阈值（日K数据不可用）"], "东财日K线"
+
+    # 写入 state：当日动态阈值 + 计算日期（便于日志核对）
+    state["dyn_levels"] = levels
+    state["dyn_date"] = now.strftime("%Y-%m-%d")
+    log(f"已写入 {len(levels)} 只标的的当日压力/支撑阈值")
+
+    lines = [f"- **压力支撑位**（近 {LEVEL_LOOKBACK} 日，已设为当日上下限）："]
+    for code, lv in levels.items():
+        lines.append(f"  - {lv['name']}（{code.upper()}）"
+                     f"压力 **{lv['high']:.2f}** / 支撑 **{lv['low']:.2f}**")
+    return lines, "东财日K线"
+
+
+def run_auto_add(hits, state, now):
+    """记录每日选股结果；连续 AUTO_ADD_DAYS 日入选的票自动加入监控队列。
+
+    连续判定：pick_streak 记录每只票当前连续入选天数，last_pick_date 记录
+    最近一次选股日期。同一天重复选股不重复累加；某天没入选的票天数清零。
+    返回 (消息行列表)，只盯分时信号（不设静态价格阈值）。
+    """
+    if not AUTO_ADD_ENABLED:
+        return []
+    today = now.strftime("%Y-%m-%d")
+    streak = state["pick_streak"]
+    seen_today = set()
+
+    for h in hits:
+        code = h["code"]
+        seen_today.add(code)
+        prev = streak.get(code)
+        if prev and prev.get("date") == today:
+            continue                      # 同一天重复调用，不累加
+        # 上次记录且不是今天 → 视为连续（选股每个交易日都跑，跨日保留天数）
+        days = (prev.get("days", 0) + 1) if prev else 1
+        streak[code] = {"days": days, "date": today, "name": h.get("name", code)}
+        log(f"  选股连续追踪 {h.get('name', code)}({code})：第 {days} 天")
+
+    # 本次（选股日）未入选的票，连续天数清零 —— 注意 hits 为空时也要执行，
+    # 否则「上次入选、这次全落空」会残留旧天数，下次重新入选被误算成连续。
+    for code in list(streak):
+        if streak[code].get("date") != today:
+            streak.pop(code, None)
+
+    state["last_pick_date"] = today
+
+    # 连续达标 → 自动加入监控（只盯分时信号）
+    added = []
+    auto = state["auto_watch"]
+    for code, rec in streak.items():
+        if rec.get("days", 0) < AUTO_ADD_DAYS or code in auto:
+            continue
+        auto[code] = {"name": rec.get("name", code), "added": today}
+        added.append(f"- **自动加入监控** {rec.get('name', code)}（{code.upper()}）"
+                     f"连续 {rec['days']} 日入选，已纳入分时买卖信号监控")
+        log(f"自动加入监控：{rec.get('name', code)}({code}) 连续 {rec['days']} 日入选")
+    return added
+
+
+def run_picker(now, state):
     """按时间窗口决定是否执行全市场选股，返回 (消息行列表, 数据源标签)。
     仅在 PICKER_ENABLED=1 且（命中 PICKER_TIME 附近 ±3 分钟 或 PICKER_FORCE）时运行。
-    任何异常都吞掉，绝不影响价格阈值与分时信号主线。
+    命中结果会交给 run_auto_add 做连续入选追踪；任何异常都吞掉，绝不影响主线。
     """
     if not PICKER_ENABLED and not PICKER_FORCE:
         return [], ""
@@ -467,10 +622,18 @@ def run_picker(now):
         return [], ""
     log(f"选股完成：{stats.get('after_loss', '?')} 只扫描，命中 {len(hits)} 只")
 
-    if not hits:
-        return ["- **全市场选股**：今日无标的命中突破/回踩条件"], "东财日K线"
-
+    # 连续入选追踪 + 自动加入监控（异常不影响选股展示）
     lines = []
+    try:
+        added = run_auto_add(hits, state, now)
+        lines.extend(added)
+    except Exception as e:
+        log(f"选股连续追踪异常（不影响选股展示）：{type(e).__name__}: {e}")
+
+    if not hits:
+        lines.append("- **全市场选股**：今日无标的命中突破/回踩条件")
+        return lines, "东财日K线"
+
     for h in hits:
         detail = ("当日放量突破" if h["signal"] == "突破"
                   else "突破后第 %s 天回踩" % h["days"])
@@ -487,6 +650,22 @@ def main():
     log(f"===== 运行时间 {now:%Y-%m-%d %H:%M:%S} (UTC+8) =====")
 
     rules = load_rules(RULES_RAW)
+
+    # 先加载 state，把「连续入选自动加入」的标的并入监控队列（只盯分时信号）
+    state = load_state()
+    auto = state.get("auto_watch", {})
+    auto_added_rules = []
+    existing_codes = {r["code"] for r in rules}
+    for code, info in auto.items():
+        if code not in existing_codes:
+            auto_added_rules.append({"code": code,
+                                     "name": info.get("name", code),
+                                     "high": None, "low": None})
+    if auto_added_rules:
+        rules.extend(auto_added_rules)
+        log(f"已并入 {len(auto_added_rules)} 只自动加入的标的："
+            + "、".join(r["name"] for r in auto_added_rules))
+
     if not rules:
         log("监控规则为空或解析失败，没有可监控的标的，退出")
         return 0
@@ -507,10 +686,24 @@ def main():
         return 1
     log(f"行情源：{source}，成功获取 {len(prices)}/{len(codes)} 只")
 
-    state = load_state()
     fired = state["fired"]
     fired_before = dict(fired)  # 快照：推送失败时回滚，保证下一轮能重试
     hits = []
+
+    # 压力/支撑位（仅 14:45 那轮）：算好后写入 state，本轮起即作为动态上下限
+    level_lines = []
+    level_source = ""
+    try:
+        level_lines, level_source = run_levels(rules, state, now)
+        hits.extend(level_lines)
+    except Exception as e:
+        log(f"压力支撑编排异常（不影响其它信号）：{type(e).__name__}: {e}")
+
+    # 当日动态阈值：优先级高于规则里的静态阈值
+    dyn = state.get("dyn_levels", {})
+    dyn_date = state.get("dyn_date", "")
+    today_str = now.strftime("%Y-%m-%d")
+    active_dyn = dyn if dyn_date == today_str else {}
 
     for r in rules:
         price = prices.get(r["code"])
@@ -519,8 +712,15 @@ def main():
             continue
         log(f"{r['name']}({r['code']})：现价 {price}")
 
-        for direction, limit, verb in (("high", r["high"], "突破上限"),
-                                       ("low", r["low"], "跌破下限")):
+        # 用当日动态阈值覆盖静态阈值（若该标的有算出来）
+        lv = active_dyn.get(r["code"], {})
+        high = lv.get("high", r["high"])
+        low = lv.get("low", r["low"])
+        if lv:
+            log(f"  -> 使用当日动态阈值：压力 {high} / 支撑 {low}")
+
+        for direction, limit, verb in (("high", high, "突破上限"),
+                                       ("low", low, "跌破下限")):
             if limit is None:
                 continue
             triggered = price >= limit if direction == "high" else price <= limit
@@ -552,7 +752,7 @@ def main():
     # 全市场选股（仅 14:30 那轮；结果并入同一条钉钉消息）
     picker_source = ""
     try:
-        picker_lines, picker_source = run_picker(now)
+        picker_lines, picker_source = run_picker(now, state)
         hits.extend(picker_lines)
     except Exception as e:
         log(f"选股异常（不影响其它信号）：{type(e).__name__}: {e}")
@@ -565,6 +765,8 @@ def main():
 
     # 多条触发合并成一条消息发送：既省钉钉每月额度，也避开 20 条/分钟限流
     src_label = source + (f"＋{sig_source}" if sig_source else "")
+    if level_source:
+        src_label += f"＋{level_source}"
     if picker_source:
         src_label += f"＋{picker_source}"
     text = (f"### {KEYWORD}\n\n"
