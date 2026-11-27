@@ -45,9 +45,11 @@
   FORCE_RUN          选填  设为 1 时忽略交易时段判断（本地调试用）
 
 压力支撑位与自动加监控（2026-11-27 新增）：
-  每天 LEVEL_TIME（默认14:45）用近 20 个交易日的最高/最低价算出每只监控标的的
-  压力位/支撑位，写入 state 作为当日动态上下限（价格检查优先用它，无则沿用规则里的
-  静态阈值）。每天选股结果记入 state，某只票连续 AUTO_ADD_DAYS 日入选后自动加入
+  每天 LEVEL_TIME（默认14:45）用自适应窗口算每只标的的压力/支撑：从近 20 个交易日
+  起逐级缩短到 15、10 日（最低 10 日），某方向阈值离现价偏差超过 LEVEL_DEVIATION_MAX%
+  （默认10%，够不着=没意义）就缩短窗口重算，压力/支撑各自独立选窗口。写入 state 作为
+  当日动态上下限（价格检查优先用它，无则沿用静态阈值）。
+  每天选股结果记入 state，某只票连续 AUTO_ADD_DAYS 日入选后自动加入
   监控队列（只盯分时信号，不设静态阈值），压力支撑到位后下次算阈值时会自动带上它。
   这些数据都存在 state.json 里靠 Actions cache 跨轮跨日保留，无需改云端 Secret。
 """
@@ -107,6 +109,8 @@ PICKER_FORCE = env("PICKER_FORCE") == "1"
 LEVEL_ENABLED = env("LEVEL_ENABLED", "1") != "0"
 LEVEL_TIME = env("LEVEL_TIME", "14:45")
 LEVEL_FORCE = env("LEVEL_FORCE") == "1"
+
+
 def _env_int(name, default):
     """读取整数型环境变量，非法值回退默认值"""
     try:
@@ -115,7 +119,18 @@ def _env_int(name, default):
         return default
 
 
-LEVEL_LOOKBACK = _env_int("LEVEL_LOOKBACK", 20)  # 近 N 个交易日
+# 压力支撑位的自适应窗口：从 LEVEL_LOOKBACK 起逐级缩短，最低 10 个交易日。
+# 判据：算出的阈值离现价偏差超过 LEVEL_DEVIATION_MAX%(即平时够不着、提醒没意义)
+# 就缩短窗口重算；到 10 日即使仍超标也用 10 日。
+LEVEL_LOOKBACK = _env_int("LEVEL_LOOKBACK", 20)
+LEVEL_MIN_LOOKBACK = 10
+LEVEL_DEVIATION_MAX = _env_int("LEVEL_DEVIATION_MAX", 10)
+
+
+def _level_windows():
+    """候选窗口降序去重，最低 LEVEL_MIN_LOOKBACK，如 20→15→10"""
+    candidates = {LEVEL_LOOKBACK, 15, LEVEL_MIN_LOOKBACK}
+    return sorted((w for w in candidates if w >= LEVEL_MIN_LOOKBACK), reverse=True)
 
 # 选股连续入选自动加入监控
 AUTO_ADD_ENABLED = env("AUTO_ADD_ENABLED", "1") != "0"
@@ -481,38 +496,63 @@ def check_tdx_signals(rules, state, now):
 
 
 # SECTION: 全市场选股（日线突破+回踩）
-def calc_support_resistance(rules, now):
-    """计算每只监控标的的短期压力位/支撑位（近 N 个交易日最高价/最低价）。
+def calc_support_resistance(rules, prices, now):
+    """自适应计算每只标的的压力位/支撑位。
 
-    返回 {code: {"name":..., "high":..., "low":...}}，失败标的自动跳过。
-    用 stock_picker.fetch_daily 拿日K，与选股共用数据源和解析，避免重复实现。
+    对每个方向独立逐级缩短窗口（20→15→10）：只要该方向的阈值离现价偏差
+    超过 LEVEL_DEVIATION_MAX%（够不着、没提醒意义）就换更短窗口重算；
+    到 10 日即使仍超标也停止（最低 10 日）。压力和支撑可能用不同窗口。
+
+    prices 用于算偏差，必须传入；取不到现价的标的退化为固定 LEVEL_LOOKBACK。
+    返回 {code: {"name","high","low","high_days","low_days"}}。
     """
     today = now.strftime("%Y-%m-%d")
+    windows = _level_windows()
     levels = {}
     if not rules:
         return levels
+
+    def adaptive(window_bars, price, side):
+        """按窗口从长到短挑第一个偏差达标的值；返回 (值, 实际天数, 偏差%)"""
+        fallback = None
+        for n in windows:
+            w = window_bars[-n:] if len(window_bars) >= n else window_bars
+            if not w:
+                continue
+            value = max(b["h"] for b in w) if side == "high" else min(b["l"] for b in w)
+            dev = ((value / price - 1) * 100 if side == "high"
+                   else (1 - value / price) * 100) if price and price > 0 else 0.0
+            # 每轮都更新兜底：若所有窗口都超标，最终返回最短那个（最低10日）
+            fallback = (value, len(w), dev)
+            if dev <= LEVEL_DEVIATION_MAX:
+                return value, len(w), dev          # 偏差可接受，采用
+        return fallback if fallback else (None, 0, 0.0)
+
     for r in rules:
         code = r["code"]
         try:
             bars = stock_picker.fetch_daily(code, count=LEVEL_LOOKBACK + 5)
-            # 排除今天未收盘那根（盘中最高最低会随行情变化，不稳定），
-            # 只用已收盘的交易日；至少留 LEVEL_LOOKBACK 根，不足则全用。
+            # 排除今天未收盘那根（盘中最高最低会随行情变化，不稳定）
             closed = [b for b in bars if b.get("date", "") < today]
-            window = closed[-LEVEL_LOOKBACK:] if closed else bars[-LEVEL_LOOKBACK:]
-            if not window:
+            base = closed if closed else bars
+            if not base:
                 log(f"  {code} 无日K数据，跳过压力支撑计算")
                 continue
-            high = max(b["h"] for b in window)
-            low = min(b["l"] for b in window)
+            price = prices.get(code) if prices else None
+            high, hd, hdev = adaptive(base, price, "high")
+            low, ld, ldev = adaptive(base, price, "low")
+            if high is None or low is None:
+                continue
             levels[code] = {"name": r["name"], "high": round(high, 3),
-                            "low": round(low, 3), "days": len(window)}
-            log(f"  {r['name']}({code}) 近{len(window)}日 压力 {high:.2f} 支撑 {low:.2f}")
+                            "low": round(low, 3), "high_days": hd, "low_days": ld}
+            log(f"  {r['name']}({code}) 压力 {high:.2f}({hd}日/偏{hdev:+.1f}%) "
+                f"支撑 {low:.2f}({ld}日/偏{ldev:+.1f}%)")
         except Exception as e:
             log(f"  {code} 压力支撑计算异常（跳过）：{type(e).__name__}: {e}")
     return levels
 
 
-def run_levels(rules, state, now):
+def run_levels(rules, state, now, prices):
     """按时间窗口计算压力/支撑，写入 state 作为当日动态价格上下限。
     返回 (消息行列表, 数据源标签)。异常吞掉，不影响主线。
     """
@@ -527,9 +567,10 @@ def run_levels(rules, state, now):
         except Exception:
             return [], ""
 
-    log(f"计算 {len(rules)} 只标的的短期压力位/支撑位（近 {LEVEL_LOOKBACK} 个交易日）…")
+    log(f"计算 {len(rules)} 只标的的短期压力位/支撑位"
+        f"（自适应窗口 {'/'.join(map(str, _level_windows()))} 日，偏差>{LEVEL_DEVIATION_MAX}% 缩短）…")
     try:
-        levels = calc_support_resistance(rules, now)
+        levels = calc_support_resistance(rules, prices, now)
     except Exception as e:
         log(f"压力支撑计算异常（不影响其它信号）：{type(e).__name__}: {e}")
         return [], ""
@@ -541,10 +582,11 @@ def run_levels(rules, state, now):
     state["dyn_date"] = now.strftime("%Y-%m-%d")
     log(f"已写入 {len(levels)} 只标的的当日压力/支撑阈值")
 
-    lines = [f"- **压力支撑位**（近 {LEVEL_LOOKBACK} 日，已设为当日上下限）："]
+    lines = ["- **压力支撑位**（自适应窗口，已设为当日上下限）："]
     for code, lv in levels.items():
         lines.append(f"  - {lv['name']}（{code.upper()}）"
-                     f"压力 **{lv['high']:.2f}** / 支撑 **{lv['low']:.2f}**")
+                     f"压力 **{lv['high']:.2f}**（{lv.get('high_days', '?')}日）"
+                     f" / 支撑 **{lv['low']:.2f}**（{lv.get('low_days', '?')}日）")
     return lines, "东财日K线"
 
 
@@ -694,7 +736,7 @@ def main():
     level_lines = []
     level_source = ""
     try:
-        level_lines, level_source = run_levels(rules, state, now)
+        level_lines, level_source = run_levels(rules, state, now, prices)
         hits.extend(level_lines)
     except Exception as e:
         log(f"压力支撑编排异常（不影响其它信号）：{type(e).__name__}: {e}")
