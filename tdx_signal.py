@@ -25,9 +25,13 @@
   新浪 quotes.sina.cn scale=1 -> 320 根跨日 1 分钟 OHLC（字段最规范）
   腾讯 web.ifzq.gtimg.cn 分时  -> 当日每分钟一个价，近似构造 OHLC（降级）
 
-信号清单（买 4 类 + 卖 4 类）
+信号清单（买 4 类 + 卖 4 类 + 叠加 1 类）
   买：★买(BB0) / 下单买入(BB) / 准备买入(AA) / 低吸买点
   卖：★卖(DD0) / 下单卖出(DD) / 准备卖出(CC) / 高抛卖点
+  叠加：超强买点 = 任一分时买点 且 同一分钟主力吸筹够强
+        （VAR7 为通达信「主力吸货」VAR1~VAR7 公式复现，见 absorb_values；
+         门槛为 VAR7 >= 本轮峰值 × STRONG_ABSORB_RATIO，默认 0.4）
+        命中时替换掉该分钟的普通买点，避免重复推送；详情保留原买点名称。
   kind=cross  上穿类，瞬时出现，按「标的|信号|bar 时间戳」去重
   kind=state  状态类，会连续成立，按「标的|信号|交易日」去重（一天一次）
 """
@@ -288,6 +292,74 @@ def midline_series(bars):
     return out
 
 
+# 超强买点的吸筹强度门槛：VAR7 >= 该股本轮K线峰值 × 此比例。
+# 用相对值而非绝对数值，是因为不同股票的 VAR7 量级能差一倍以上（实测生益峰值约31、
+# 德福约66），固定数值会导致有的股票几乎全命中、有的几乎不命中。0.4 实测三只均约
+# 4~5 次/天。想更宽松调低（如 0.3），想更严格调高（如 0.5）。
+STRONG_ABSORB_RATIO = 0.4
+
+
+def absorb_values(bars):
+    """通达信「主力吸货 / 主力吸筹」指标的 Python 复现（1 分钟周期）。
+
+    原公式（逐句对应，不含绘图语句）：
+      VAR1:=REF(LOW,1);
+      VAR2:=SMA(ABS(LOW-VAR1),3,1)/SMA(MAX(LOW-VAR1,0),3,1)*100;
+      VAR3:=EMA(IF(CLOSE*1.2,VAR2*10,VAR2/10),3);
+      VAR4:=LLV(LOW,38);
+      VAR5:=HHV(VAR3,38);
+      VAR6:=IF(LLV(LOW,90),1,0);
+      VAR7:=EMA(IF(LOW<=VAR4,(VAR3+VAR5*2)/2,0),3)/618*VAR6;
+     主力吸货:=VAR7;  STICKLINE(VAR7,0,VAR7,...) 即 VAR7>0 时画出柱子。
+
+    通达信 IF(X,A,B) 把 X 当布尔用：非 0 即真。
+      · CLOSE*1.2 对股票恒 >0，故 VAR3 = EMA(VAR2*10,3)；
+      · LLV(LOW,90) 对股票恒 >0，故 VAR6 = 1。
+    这里仍按原表达式判一遍，保留忠实度。
+    返回与 bars 等长的 VAR7 列表；VAR7>0 视为「有主力吸筹」。
+    """
+    n = len(bars)
+    low = [b["low"] for b in bars]
+    close = [b["close"] for b in bars]
+
+    # VAR1 / VAR2：类 RSI 的强度，分母为 0 时按通达信记 0
+    var1 = [None] + low[:-1]
+    absd, up = [], []
+    for i in range(n):
+        d = 0.0 if var1[i] is None else low[i] - var1[i]
+        absd.append(abs(d))
+        up.append(max(d, 0.0))
+    sma_abs = sma(absd, 3, 1)
+    sma_up = sma(up, 3, 1)
+    var2 = []
+    for i in range(n):
+        den = sma_up[i]
+        var2.append(sma_abs[i] / den * 100
+                    if den is not None and abs(den) > 1e-12 else 0.0)
+
+    # VAR3:=EMA(IF(CLOSE*1.2,VAR2*10,VAR2/10),3)
+    var2x = [v * 10 if (close[i] * 1.2) != 0 else v / 10
+             for i, v in enumerate(var2)]
+    var3 = ema(var2x, 3)
+
+    # VAR4 / VAR5 / VAR6
+    var4 = llv(low, 38)
+    var5 = hhv(var3, 38)
+    l90 = llv(low, 90)
+    var6 = [1.0 if (v is not None and v != 0) else 0.0 for v in l90]
+
+    # VAR7:=EMA(IF(LOW<=VAR4,(VAR3+VAR5*2)/2,0),3)/618*VAR6
+    inner = []
+    for i in range(n):
+        if var4[i] is not None and low[i] <= var4[i]:
+            base_val = (var3[i] + var5[i] * 2) / 2 if var5[i] is not None else var3[i] / 2
+            inner.append(base_val)
+        else:
+            inner.append(0.0)
+    var7 = ema(inner, 3)
+    return [(var7[i] / 618) * var6[i] for i in range(n)]
+
+
 def _fmt(v, nd=2):
     return "-" if v is None else f"{v:.{nd}f}"
 
@@ -328,6 +400,9 @@ def analyze(bars):
     trend = ema(v11, 3)
 
     mid = midline_series(bars)
+    absorb = absorb_values(bars)   # 主力吸筹 VAR7，与 bars 等长
+    absorb_peak = max(absorb) if absorb else 0.0
+    absorb_line = absorb_peak * STRONG_ABSORB_RATIO  # 强度门槛（相对本轮峰值）
 
     t1, t2 = ref(trend, 1), ref(trend, 2)
     g1, g2 = ref(G, 1), ref(G, 2)
@@ -348,6 +423,8 @@ def analyze(bars):
                             "kind": kind, "detail": detail})
 
         base = f"趋势线 {_fmt(t)}｜现价 {_fmt(c, 3)}｜中线1 {_fmt(m, 3)}"
+
+        buy_start = len(signals)  # 买入段起点，供「超强买点」叠加判断用
 
         # ---------------- 买入 ----------------
         # BB0:=REF(趋势线,1)<11 AND CROSS(趋势线,11) AND C<中线1  -> ★买
@@ -374,6 +451,20 @@ def analyze(bars):
                 and g1[i] < g2[i] and G[i] < 8 and t < 8):
             add("低吸买点", "buy", "state",
                 f"G 拐头向上（{_fmt(g1[i])}→{_fmt(G[i])}）且趋势线<8，" + base)
+
+        # 超强买点：任一分时买点 + 同一分钟主力吸筹够强（VAR7>=峰值×门槛）→ 升级提示。
+        # 不直接用 VAR7>0：该值经 EMA 平滑后几乎全天为正（实测 316/320 分钟），
+        # 用相对强度门槛才能筛出真正吸筹放量的分钟，让「超强」名副其实。
+        # 去掉本分钟已加入的普通买点，避免普通/超强重复推送；去重节奏取最宽松者
+        # （state 优先于 cross，保证一天最多一次，不刷屏）。
+        buy_hits = [s for s in signals[buy_start:] if s["side"] == "buy"]
+        if buy_hits and absorb[i] >= absorb_line and absorb_line > 0:
+            del signals[buy_start:]
+            orig_names = list(dict.fromkeys(s["name"] for s in buy_hits))
+            kind = "state" if any(s["kind"] == "state" for s in buy_hits) else "cross"
+            add("超强买点", "buy", kind,
+                f"分时买点（{'、'.join(orig_names)}）叠加主力吸筹放量 "
+                f"VAR7={absorb[i]:.2f}（门槛 {absorb_line:.2f}），" + base)
 
         # ---------------- 卖出 ----------------
         # DD0:=REF(趋势线,1)>89 AND CROSS(89,趋势线) AND C>中线1 -> ★卖
@@ -404,7 +495,7 @@ def analyze(bars):
         out.append({"ts": b["ts"], "date": b["date"],
                     "hhmm": b["ts"][8:10] + ":" + b["ts"][10:12],
                     "close": c, "trend": t, "mid": m, "g": G[i],
-                    "signals": signals})
+                    "absorb": absorb[i], "signals": signals})
     return out
 
 
