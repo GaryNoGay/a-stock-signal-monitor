@@ -53,6 +53,14 @@ on:
         options:
           - 'false'
           - 'true'
+      sector_force:
+        description: '强制推送一次板块前三（用于测试）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -118,6 +126,13 @@ jobs:
           HOT_ENABLED: ${{ secrets.HOT_ENABLED }}
           HOT_TOP_N: ${{ secrets.HOT_TOP_N }}
           HOT_TYPE: ${{ secrets.HOT_TYPE }}
+          # 选填：板块轮动（默认开启，行业板块前三+排名快速上升）
+          SECTOR_ENABLED: ${{ secrets.SECTOR_ENABLED }}
+          SECTOR_TYPE: ${{ secrets.SECTOR_TYPE }}
+          SECTOR_TOP_N: ${{ secrets.SECTOR_TOP_N }}
+          SECTOR_POOL: ${{ secrets.SECTOR_POOL }}
+          SECTOR_JUMP: ${{ secrets.SECTOR_JUMP }}
+          SECTOR_FORCE: ${{ github.event.inputs.sector_force == 'true' && '1' || '' }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
         run: python3 stock_monitor.py

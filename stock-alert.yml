@@ -1,0 +1,147 @@
+name: 宙邦转债监控（价格阈值 + 分时买卖 + 14:30选股）
+
+# 放到仓库的 .github/workflows/ 目录下，文件名保持 .yml 后缀。
+# 必须提交到默认分支（通常是 main），定时任务才会生效。
+#
+# 每轮同时跑多路检查（详见 tdx_signal.py / stock_picker.py / 部署说明.md）：
+#   1) 价格阈值 210 / 160
+#   2) 通达信分时买卖提示指标，逐根回放 320 根 1 分钟 K 线，
+#      补算自上次运行以来新增分钟里出现的 8 类买卖信号
+#   3) 全市场日线突破选股（仅 14:30 那轮，PICKER_ENABLED=1 时），
+#      市值 50-1000 亿、剔除 ST/科创/北证/连续三年亏损
+# 分时/选股模块需同目录的 tdx_signal.py、stock_picker.py，检出时一并带下来。
+
+on:
+  # 推送代码后自动跑一次常规检查；部署验证请用下面的 Run workflow + force_run=true
+  push:
+    branches: [main]
+
+  # ── 原生 schedule 已停用（2026-11-16）──
+  # 该 GitHub 账号的 scheduled workflow 从未触发，现由 cron-job.org 外部调用
+  # workflow_dispatch 接管（51 轮/交易日）。两条链路并存会变成 102 轮/日
+  # ≈ 2142 分钟/月，超过 Free 的 2000 分钟额度。
+  # 需要恢复原生定时时，删除下面各行行首的 # 即可。
+  # schedule:
+  # # ⚠️ GitHub Actions 的 cron 用的是 UTC 时间，且最小粒度为 5 分钟
+  # # 深交所交易时段 09:15-11:32 / 13:00-15:05 (UTC+8)，可转债与股票一致
+  # #   -> UTC 01:15-03:32 / 05:00-07:05
+  # # 按 5 分钟粒度精确覆盖，共 51 轮/交易日（首轮 09:30，跳过集合竞价 3 轮；旧的整段写法是 72 轮，含 21 次空跑）
+  # # 只使用 GitHub 文档明确支持的 * / , / - 写法，不用「范围/步长」组合，避免解析差异
+  # # 脚本内部还会再判一次时段，节假日/非盘中直接退出，作为兜底
+  # - cron: '30,35,40,45,50,55 1 * * 1-5'                       # 09:30-09:55
+  # - cron: '0,5,10,15,20,25,30,35,40,45,50,55 2 * * 1-5'      # 10:00-10:55
+  # - cron: '0,5,10,15,20,25,30 3 * * 1-5'                       # 11:00-11:30
+  # - cron: '0,5,10,15,20,25,30,35,40,45,50,55 5,6 * * 1-5'    # 13:00-14:55
+  # - cron: '0,5 7 * * 1-5'                                      # 15:00-15:05
+
+  workflow_dispatch:
+    # 允许在 Actions 页面点按钮手动跑一次，方便调试
+    inputs:
+      force_run:
+        description: '忽略交易时段判断，强制执行一次（true/false）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      picker_force:
+        description: '强制执行全市场选股（忽略14:30时间窗口，用于测试）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      sector_force:
+        description: '强制推送一次板块前三（用于测试）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
+
+# 同一时刻只跑一轮，避免并发写坏状态文件。
+# queue: max（GitHub 较新特性）：后续轮次排队等待而不是被新触发的轮次顶掉。
+# 这样即使 14:30 选股那轮异常拖慢，14:35/14:40 的股价与买卖提醒也会依次执行，
+# 不会因默认 queue:single 只保留一个 pending 而被取消。正常情况不排队，不影响额度。
+concurrency:
+  group: stock-monitor
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    # 14:30 选股那轮扫描全市场约 2 分钟，留足余量避免网络抖动超时
+    timeout-minutes: 6
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 脚本只用标准库，不需要 pip install，省下十几秒运行时长
+
+      - name: 恢复上一轮的触发状态
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          # key 带 run_id 保证每次都是新键（同键不会覆盖旧缓存）
+          key: state-${{ github.run_id }}
+          # 按前缀回退，命中最近一次保存的状态
+          restore-keys: state-
+
+      - name: 执行价格阈值与分时信号监控
+        env:
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          DINGTALK_KEYWORD: ${{ secrets.DINGTALK_KEYWORD }}
+          # 选填：不建这条 Secret 时，脚本用内置的「宙邦转债 210 / 160」默认规则
+          STOCK_RULES: ${{ secrets.STOCK_RULES }}
+          # 选填：分时指标信号默认开启；不建这两条 Secret 即用内置默认值
+          SIGNAL_ENABLED: ${{ secrets.SIGNAL_ENABLED }}
+          SIGNAL_CODES: ${{ secrets.SIGNAL_CODES }}
+          # 选填：全市场日线选股，设 1 开启；仅在 PICKER_TIME（默认14:30）±3 分钟内执行
+          PICKER_ENABLED: ${{ secrets.PICKER_ENABLED }}
+          PICKER_TIME: ${{ secrets.PICKER_TIME }}
+          PICKER_FORCE: ${{ github.event.inputs.picker_force == 'true' && '1' || '' }}
+          # 选填：14:45 压力支撑位（默认开启，设 0 关闭；可作为当日价格上下限）
+          LEVEL_ENABLED: ${{ secrets.LEVEL_ENABLED }}
+          LEVEL_TIME: ${{ secrets.LEVEL_TIME }}
+          LEVEL_LOOKBACK: ${{ secrets.LEVEL_LOOKBACK }}
+          # 选填：选股连续入选自动加入监控（默认开启，连续 3 日）
+          AUTO_ADD_ENABLED: ${{ secrets.AUTO_ADD_ENABLED }}
+          AUTO_ADD_DAYS: ${{ secrets.AUTO_ADD_DAYS }}
+          AUTO_ADD_MAX: ${{ secrets.AUTO_ADD_MAX }}
+          # 选填：同花顺热榜新面孔监控（默认开启，前10名）
+          HOT_ENABLED: ${{ secrets.HOT_ENABLED }}
+          HOT_TOP_N: ${{ secrets.HOT_TOP_N }}
+          HOT_TYPE: ${{ secrets.HOT_TYPE }}
+          # 选填：板块轮动（默认开启，行业板块前三+排名快速上升）
+          SECTOR_ENABLED: ${{ secrets.SECTOR_ENABLED }}
+          SECTOR_TYPE: ${{ secrets.SECTOR_TYPE }}
+          SECTOR_TOP_N: ${{ secrets.SECTOR_TOP_N }}
+          SECTOR_POOL: ${{ secrets.SECTOR_POOL }}
+          SECTOR_JUMP: ${{ secrets.SECTOR_JUMP }}
+          SECTOR_FORCE: ${{ github.event.inputs.sector_force == 'true' && '1' || '' }}
+          # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
+          FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
+        run: python3 stock_monitor.py
+
+      - name: 保存本轮触发状态
+        # 非交易时段脚本会提前退出、不生成 state.json，此时跳过保存，避免缓存路径报错
+        # 拆成 restore/save 两个专用 action，避免隐式 post 与显式保存争用同一个 key
+        if: ${{ always() && hashFiles('state.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}

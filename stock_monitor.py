@@ -155,6 +155,15 @@ HOT_ENABLED = env("HOT_ENABLED", "1") != "0"
 HOT_TOP_N = _env_int("HOT_TOP_N", 10)
 HOT_TYPE = env("HOT_TYPE", "hour")   # hour=小时榜 / day=日榜
 
+# 板块轮动监控（复现通达信 .401 板块轮动的核心：板块涨幅排名 + 排名变化）
+# 数据源用东方财富板块行情（免费、无需密钥），industry=行业板块 / concept=概念板块
+SECTOR_ENABLED = env("SECTOR_ENABLED", "1") != "0"
+SECTOR_TYPE = env("SECTOR_TYPE", "industry")   # industry / concept
+SECTOR_TOP_N = _env_int("SECTOR_TOP_N", 3)     # 涨幅榜前三板块
+SECTOR_POOL = _env_int("SECTOR_POOL", 100)     # 只比较前 N 名，避免榜单尾部噪声
+SECTOR_JUMP = _env_int("SECTOR_JUMP", 20)      # 排名上升达到多少名算「快速上升」
+SECTOR_FORCE = env("SECTOR_FORCE") == "1"      # 强制推送一次前三（测试用）
+
 # 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
 # 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
 SIGNAL_ENABLED = env("SIGNAL_ENABLED", "1") != "0"
@@ -364,13 +373,17 @@ def load_state():
             "last_pick_date": last_pick_date or "",
             "dyn_levels": {},   # 当日压力/支撑阈值，跨日作废
             "hot_prev": hot_prev or [],   # 热榜快照跨日保留（跨日首轮靠它识别新面孔）
+            "sector_prev": {},  # 板块排名快照跨日作废，否则隔夜比较会产生假跃升
+            "sector_top": [],   # 上次已提醒过的涨幅前三组合
         }
     state.setdefault("date", today)
-    for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels"):
+    for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
+                "sector_prev"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
-    if not isinstance(state.get("hot_prev"), list):
-        state["hot_prev"] = []
+    for key in ("hot_prev", "sector_top"):
+        if not isinstance(state.get(key), list):
+            state[key] = []
     return state
 
 
@@ -773,6 +786,126 @@ def run_hot(state, now):
     return lines, "同花顺热榜", cur_codes
 
 
+# SECTION: 板块轮动
+SECTOR_URL = ("https://push2.eastmoney.com/api/qt/clist/get"
+              "?pn=1&pz={pool}&po=1&np=1&fltt=2&invt=2&fid=f3"
+              "&fs=m:90%2Bt:{board_type}"
+              "&fields=f12,f14,f3,f62,f104,f105,f128,f140")
+
+
+def fetch_sector_ranks():
+    """抓东方财富板块涨幅榜，返回 [(代码, 名称, 涨幅%, 主力净流入, 上涨家数, 下跌家数, 领涨股)]。"""
+    board_type = 3 if SECTOR_TYPE == "concept" else 2
+    url = SECTOR_URL.format(pool=max(SECTOR_POOL, SECTOR_TOP_N, 10),
+                            board_type=board_type)
+    raw = _http_get(url, timeout=12)
+    data = json.loads(raw.decode("utf-8", "ignore"))
+    diff = ((data.get("data") or {}).get("diff")) or []
+    out = []
+    for x in diff:
+        code = str(x.get("f12") or "").strip()
+        name = str(x.get("f14") or "").strip()
+        if not code or not name:
+            continue
+        out.append((code, name, _num(x.get("f3")), _num(x.get("f62")),
+                    x.get("f104"), x.get("f105"),
+                    str(x.get("f128") or "").strip()))
+    return out
+
+
+def _fmt_pct(v):
+    try:
+        return f"{float(v):+.2f}%"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def run_sector(state, now):
+    """板块轮动：涨幅前三 + 排名快速上升的板块。
+
+    算法对齐通达信 .401 板块轮动的核心——不看绝对涨幅，看「在所有板块里的
+    排名」以及「排名的位移」。本轮排名与上一轮快照比较，上升达到 SECTOR_JUMP
+    即提醒；涨幅前三名单发生变化也提醒。同一板块当天只提醒一次。
+    返回 (消息行列表, 数据源标签, 新排名快照, 新前三代码)；快照由 main 在
+    推送成功/本轮无触发时提交，失败则丢弃，下一轮重试避免漏报。
+    """
+    if not SECTOR_ENABLED:
+        return [], "", None, None
+    try:
+        rows = fetch_sector_ranks()
+    except Exception as e:
+        log(f"板块轮动抓取失败（不影响其它信号）：{type(e).__name__}: {e}")
+        return [], "", None, None
+
+    pool = min(len(rows), max(SECTOR_POOL, SECTOR_TOP_N, 10))
+    rows = rows[:pool]
+    if not rows:
+        return [], "", None, None
+
+    cur = {}
+    for i, (code, name, pct, flow, up, down, leader) in enumerate(rows, 1):
+        cur[code] = {"r": i, "n": name, "p": pct, "l": leader}
+    prev = state.get("sector_prev") or {}
+    fired = state["fired"]
+    lines = []
+
+    # 1) 涨幅前三：只在组合发生变化时提醒，避免每 5 分钟重复刷同一批
+    top = rows[:SECTOR_TOP_N]
+    top_codes = [r[0] for r in top]
+    old_top = state.get("sector_top") or []
+    if isinstance(old_top, list):
+        old_top_key = "|".join(old_top)
+    else:
+        old_top_key = str(old_top)
+    if SECTOR_FORCE or (top_codes and "|".join(top_codes) != old_top_key):
+        parts = []
+        for i, (code, name, pct, flow, up, down, leader) in enumerate(top, 1):
+            parts.append(f"{i}.{name} {_fmt_pct(pct)}"
+                         + (f"（领涨 {leader}）" if leader else ""))
+        lines.append("- **板块前三** " + "｜".join(parts))
+        log(f"板块前三变化：{' / '.join(parts)}")
+
+    # 2) 排名跃升：与上轮快照比较，只在前 SECTOR_POOL 名内比较，过滤尾部噪声
+    label = "概念板块" if SECTOR_TYPE == "concept" else "行业板块"
+    jumps = []
+    if prev:   # 首轮（含跨日首轮）只建基线，否则会把整个涨幅榜误判成「新进榜单」
+        for code, info in cur.items():
+            rank = info["r"]
+            pinfo = prev.get(code)
+            if not pinfo:
+                # 上轮不在池子里，本轮新进前一半，也算明显跃升
+                if rank <= max(SECTOR_POOL // 2, SECTOR_TOP_N):
+                    rise = (pool + 1) - rank
+                    jumps.append((rise, code, info, None, "新进榜单"))
+                continue
+            try:
+                prank = int(pinfo.get("r"))
+            except (TypeError, ValueError):
+                continue
+            rise = prank - rank
+            if rise >= SECTOR_JUMP:
+                jumps.append((rise, code, info, prank, f"上升{rise}位"))
+
+    jumps.sort(key=lambda x: x[0], reverse=True)
+    for rise, code, info, prank, desc in jumps[:3]:
+        key = f"sector|{code}"
+        if key in fired:
+            log(f"板块跃升 {info['n']} 今日 {fired[key]} 已提醒，跳过")
+            continue
+        fired[key] = f"{now:%H:%M:%S}"
+        arrow = f"第{prank}名 → 第{info['r']}名" if prank else f"进入第{info['r']}名"
+        lines.append(
+            f"- **板块跃升** {info['n']}：{arrow}（{desc}），"
+            f"涨幅 **{_fmt_pct(info['p'])}**"
+            + (f"，领涨 {info['l']}" if info['l'] else "")
+        )
+        log(f"板块跃升：{info['n']} {arrow} {desc}")
+
+    new_prev = {code: {"r": info["r"], "n": info["n"], "p": info["p"]}
+                for code, info in cur.items()}
+    return lines, f"东方财富{label}轮动", new_prev, top_codes
+
+
 def run_picker(now, state):
     """按时间窗口决定是否执行全市场选股，返回 (消息行列表, 数据源标签)。
     仅在 PICKER_ENABLED=1 且（命中 PICKER_TIME 附近 ±3 分钟 或 PICKER_FORCE）时运行。
@@ -946,11 +1079,25 @@ def main():
     except Exception as e:
         log(f"热榜监控异常（不影响其它信号）：{type(e).__name__}: {e}")
 
+    # 板块轮动：涨幅前三 + 排名快速上升（每轮检查，同一板块当天只提醒一次）
+    sector_source = ""
+    sector_prev = None
+    sector_top = None
+    try:
+        sector_lines, sector_source, sector_prev, sector_top = run_sector(state, now)
+        hits.extend(sector_lines)
+    except Exception as e:
+        log(f"板块轮动异常（不影响其它信号）：{type(e).__name__}: {e}")
+
     if not hits:
         log("本轮无触发条件")
         state["sig_cursor"].update(pending_cursors)
         if hot_snapshot:
             state["hot_prev"] = hot_snapshot   # 无提醒也推进基线，避免重复判新
+        if sector_prev is not None:
+            state["sector_prev"] = sector_prev   # 无提醒也推进排名基线
+        if sector_top is not None:
+            state["sector_top"] = sector_top
         save_state(state)
         return 0
 
@@ -962,6 +1109,8 @@ def main():
         src_label += f"＋{picker_source}"
     if hot_source:
         src_label += f"＋{hot_source}"
+    if sector_source:
+        src_label += f"＋{sector_source}"
     text = (f"### {KEYWORD}\n\n"
             + "\n".join(hits)
             + f"\n\n> 数据源：{src_label}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
@@ -971,6 +1120,10 @@ def main():
         state["sig_cursor"].update(pending_cursors)
         if hot_snapshot:
             state["hot_prev"] = hot_snapshot   # 推送成功才推进热榜基线
+        if sector_prev is not None:
+            state["sector_prev"] = sector_prev   # 推送成功才推进板块排名基线
+        if sector_top is not None:
+            state["sector_top"] = sector_top
         save_state(state)
     else:
         # 推送失败：回滚本轮新增的触发记录与游标，下一轮会重试，避免漏报
