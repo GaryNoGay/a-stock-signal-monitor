@@ -114,6 +114,10 @@ jobs:
           AUTO_ADD_ENABLED: ${{ secrets.AUTO_ADD_ENABLED }}
           AUTO_ADD_DAYS: ${{ secrets.AUTO_ADD_DAYS }}
           AUTO_ADD_MAX: ${{ secrets.AUTO_ADD_MAX }}
+          # 选填：同花顺热榜新面孔监控（默认开启，前10名）
+          HOT_ENABLED: ${{ secrets.HOT_ENABLED }}
+          HOT_TOP_N: ${{ secrets.HOT_TOP_N }}
+          HOT_TYPE: ${{ secrets.HOT_TYPE }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
         run: python3 stock_monitor.py

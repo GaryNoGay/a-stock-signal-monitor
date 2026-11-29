@@ -43,6 +43,9 @@
   AUTO_ADD_MAX       选填  自动加入监控的标的上限，默认 5；满了替换最早加入的，
                            手动配置的标的不参与替换；设 0 不限
   AUTO_ADD_ENABLED   选填  设为 0 关闭自动加入监控，默认开启
+  HOT_ENABLED        选填  设为 0 关闭同花顺热榜监控，默认开启
+  HOT_TOP_N          选填  热榜前 N 名算「新面孔」，默认 10
+  HOT_TYPE           选填  热榜类型 hour(小时榜)/day(日榜)，默认 hour
   STATE_FILE         选填  去重状态文件路径，默认 state.json
   FORCE_RUN          选填  设为 1 时忽略交易时段判断（本地调试用）
 
@@ -55,6 +58,13 @@
   监控队列（只盯分时信号，不设静态阈值），压力支撑到位后下次算阈值时会自动带上它。
   自动加入最多 AUTO_ADD_MAX 只（默认5），满了替换最早加入的；手动配置的标的不被替换。
   这些数据都存在 state.json 里靠 Actions cache 跨轮跨日保留，无需改云端 Secret。
+
+同花顺热榜监控（2026-11-29 新增）：
+  每轮抓取同花顺热榜前 HOT_TOP_N 名（默认10），某只票「首次进入前N」时推钉钉提醒，
+  同一只票当天只提醒一次（靠 state 里的 hot_seen 按日去重）。
+  「首次进入」判定：本轮在前N 且 上一轮记录里不在前N → 算新冲进；首次运行会把当前
+  前N 记为基线、不提醒（避免一上来刷屏）。热点切换时能实时看到新冒头的票。
+  异常吞掉不影响价格/分时主线；HOT_ENABLED=0 可关闭。
 """
 
 import base64
@@ -139,6 +149,11 @@ def _level_windows():
 AUTO_ADD_ENABLED = env("AUTO_ADD_ENABLED", "1") != "0"
 AUTO_ADD_DAYS = _env_int("AUTO_ADD_DAYS", 3)
 AUTO_ADD_MAX = _env_int("AUTO_ADD_MAX", 5)   # 自动加入的标的上限，0=不限；满了替换最早加入的（手动配置的不动）
+
+# 同花顺热榜监控：前 N 名出现新面孔时提醒
+HOT_ENABLED = env("HOT_ENABLED", "1") != "0"
+HOT_TOP_N = _env_int("HOT_TOP_N", 10)
+HOT_TYPE = env("HOT_TYPE", "hour")   # hour=小时榜 / day=日榜
 
 # 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
 # 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
@@ -332,10 +347,11 @@ def load_state():
         state = {}
 
     cursors = state.get("sig_cursor")
-    # 以下三个字段需要跨日保留：选股连续天数、自动加入的标的、今日已记录阈值
+    # 以下字段需要跨日保留：选股连续天数、自动加入的标的、上次热榜快照
     streak = state.get("pick_streak")
     auto = state.get("auto_watch")
     last_pick_date = state.get("last_pick_date")
+    hot_prev = state.get("hot_prev")   # 上一轮热榜前N代码列表，判定「新冲进」用
     if state.get("date") != today:
         if state.get("date"):
             log(f"日期滚动 {state.get('date')} -> {today}，清空已触发记录与当日动态阈值")
@@ -347,11 +363,14 @@ def load_state():
             "auto_watch": auto or {},
             "last_pick_date": last_pick_date or "",
             "dyn_levels": {},   # 当日压力/支撑阈值，跨日作废
+            "hot_prev": hot_prev or [],   # 热榜快照跨日保留（跨日首轮靠它识别新面孔）
         }
     state.setdefault("date", today)
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
+    if not isinstance(state.get("hot_prev"), list):
+        state["hot_prev"] = []
     return state
 
 
@@ -671,6 +690,89 @@ def run_auto_add(hits, state, now):
     return added
 
 
+HOT_URL = ("https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/stock"
+           "?stock_type=a&type={type}&list_type=normal")
+
+
+def fetch_hot_list():
+    """抓取同花顺热榜，返回 [(code6, name, rate, rise, tag), ...] 按排名升序；失败返回 []。"""
+    url = HOT_URL.format(type=HOT_TYPE)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+        "Referer": "https://www.10jqka.com.cn/",
+        "Accept": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        data = json.loads(resp.read().decode("utf-8", "ignore"))
+    if data.get("status_code") != 0:
+        raise ValueError(f"接口返回 status_code={data.get('status_code')}")
+    lst = (data.get("data") or {}).get("stock_list") or []
+    out = []
+    for x in lst:
+        code = str(x.get("code") or "").strip()
+        name = str(x.get("name") or "").strip()
+        if not code or not name:
+            continue
+        tag = x.get("tag") or {}
+        pop = str(tag.get("popularity_tag") or "").replace("\n", " ").strip()
+        concepts = tag.get("concept_tag") or []
+        out.append((code, name, x.get("rate"), x.get("rise_and_fall"),
+                    pop, "、".join(concepts[:3])))
+    return out
+
+
+def run_hot(state, now):
+    """热榜前 HOT_TOP_N 出现新面孔时生成提醒行。
+
+    判定：本轮在前N 且不在 state["hot_prev"] → 新冲进；fired 按日去重（一天一次）。
+    首次运行（hot_prev 为空）只记基线不提醒，避免一上来刷屏。
+    返回 (消息行列表, 数据源标签, 新快照)；新快照由 main 在推送成功时提交。
+    异常吞掉不影响主线。
+    """
+    if not HOT_ENABLED:
+        return [], "", None
+    try:
+        rows = fetch_hot_list()
+    except Exception as e:
+        log(f"同花顺热榜抓取失败（不影响其它信号）：{type(e).__name__}: {e}")
+        return [], "", None
+
+    top = rows[:HOT_TOP_N]
+    if not top:
+        return [], "", None
+    cur_codes = [r[0] for r in top]
+    prev = state.get("hot_prev") or []
+    fired = state["fired"]
+
+    lines = []
+    if prev:   # 非空才有「上一轮」基准；首次运行只记基线
+        for rank, (code, name, rate, rise, pop, concepts) in enumerate(top, 1):
+            if code in prev:
+                continue        # 之前就在前N，不是新面孔
+            key = f"hot|{code}"
+            if key in fired:
+                log(f"热榜新面孔 {name}({code}) 今日 {fired[key]} 已提醒，跳过")
+                continue
+            fired[key] = f"{now:%H:%M:%S}"
+            try:
+                rise_s = f"{float(rise):+.2f}%" if rise is not None else "-"
+                rate_s = f"{float(rate):.0f}" if rate is not None else "-"
+            except (TypeError, ValueError):
+                rise_s, rate_s = str(rise), str(rate)
+            extra = " ".join(x for x in (pop, concepts) if x)
+            lines.append(
+                f"- **热榜新面孔** 第{rank}名 {name}（{code}）"
+                f"涨幅 **{rise_s}**，热度 {rate_s}"
+                + (f"，{extra}" if extra else "")
+            )
+            log(f"热榜新面孔：第{rank}名 {name}({code}) 涨幅 {rise_s}")
+
+    # 不直接写 state：新快照随消息一起返回，由 main 在推送成功时才提交，
+    # 推送失败则丢弃，下一轮用旧快照重试，避免漏报。
+    return lines, "同花顺热榜", cur_codes
+
+
 def run_picker(now, state):
     """按时间窗口决定是否执行全市场选股，返回 (消息行列表, 数据源标签)。
     仅在 PICKER_ENABLED=1 且（命中 PICKER_TIME 附近 ±3 分钟 或 PICKER_FORCE）时运行。
@@ -835,9 +937,20 @@ def main():
     except Exception as e:
         log(f"选股异常（不影响其它信号）：{type(e).__name__}: {e}")
 
+    # 同花顺热榜新面孔（每轮检查；当天每只票只提醒一次）
+    hot_source = ""
+    hot_snapshot = None
+    try:
+        hot_lines, hot_source, hot_snapshot = run_hot(state, now)
+        hits.extend(hot_lines)
+    except Exception as e:
+        log(f"热榜监控异常（不影响其它信号）：{type(e).__name__}: {e}")
+
     if not hits:
         log("本轮无触发条件")
         state["sig_cursor"].update(pending_cursors)
+        if hot_snapshot:
+            state["hot_prev"] = hot_snapshot   # 无提醒也推进基线，避免重复判新
         save_state(state)
         return 0
 
@@ -847,6 +960,8 @@ def main():
         src_label += f"＋{level_source}"
     if picker_source:
         src_label += f"＋{picker_source}"
+    if hot_source:
+        src_label += f"＋{hot_source}"
     text = (f"### {KEYWORD}\n\n"
             + "\n".join(hits)
             + f"\n\n> 数据源：{src_label}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
@@ -854,6 +969,8 @@ def main():
     if send_dingtalk(KEYWORD, text):
         log(f"推送成功，共 {len(hits)} 条告警")
         state["sig_cursor"].update(pending_cursors)
+        if hot_snapshot:
+            state["hot_prev"] = hot_snapshot   # 推送成功才推进热榜基线
         save_state(state)
     else:
         # 推送失败：回滚本轮新增的触发记录与游标，下一轮会重试，避免漏报
