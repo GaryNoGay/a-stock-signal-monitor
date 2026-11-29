@@ -126,6 +126,10 @@ jobs:
           HOT_ENABLED: ${{ secrets.HOT_ENABLED }}
           HOT_TOP_N: ${{ secrets.HOT_TOP_N }}
           HOT_TYPE: ${{ secrets.HOT_TYPE }}
+          # 选填：人气排名跃升前三（前50名内比较，上升≥5位才提醒）
+          HOT_RANK_POOL: ${{ secrets.HOT_RANK_POOL }}
+          HOT_RANK_TOP: ${{ secrets.HOT_RANK_TOP }}
+          HOT_RANK_MIN_JUMP: ${{ secrets.HOT_RANK_MIN_JUMP }}
           # 选填：板块轮动（默认开启，行业板块前三+排名快速上升）
           SECTOR_ENABLED: ${{ secrets.SECTOR_ENABLED }}
           SECTOR_TYPE: ${{ secrets.SECTOR_TYPE }}

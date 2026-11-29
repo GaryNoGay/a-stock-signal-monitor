@@ -154,6 +154,10 @@ AUTO_ADD_MAX = _env_int("AUTO_ADD_MAX", 5)   # 自动加入的标的上限，0=�
 HOT_ENABLED = env("HOT_ENABLED", "1") != "0"
 HOT_TOP_N = _env_int("HOT_TOP_N", 10)
 HOT_TYPE = env("HOT_TYPE", "hour")   # hour=小时榜 / day=日榜
+# 人气排名跃升：在热榜前 HOT_RANK_POOL 名里比较排名，提醒上升最多的几只
+HOT_RANK_POOL = _env_int("HOT_RANK_POOL", 50)
+HOT_RANK_TOP = _env_int("HOT_RANK_TOP", 3)
+HOT_RANK_MIN_JUMP = _env_int("HOT_RANK_MIN_JUMP", 5)
 
 # 板块轮动监控（复现通达信 .401 板块轮动的核心：板块涨幅排名 + 排名变化）
 # 数据源用东方财富板块行情（免费、无需密钥），industry=行业板块 / concept=概念板块
@@ -375,10 +379,11 @@ def load_state():
             "hot_prev": hot_prev or [],   # 热榜快照跨日保留（跨日首轮靠它识别新面孔）
             "sector_prev": {},  # 板块排名快照跨日作废，否则隔夜比较会产生假跃升
             "sector_top": [],   # 上次已提醒过的涨幅前三组合
+            "hot_rank_prev": {},   # 人气排名快照跨日作废，避免隔夜假跃升
         }
     state.setdefault("date", today)
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
-                "sector_prev"):
+                "sector_prev", "hot_rank_prev"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
     for key in ("hot_prev", "sector_top"):
@@ -736,24 +741,25 @@ def fetch_hot_list():
 
 
 def run_hot(state, now):
-    """热榜前 HOT_TOP_N 出现新面孔时生成提醒行。
+    """热榜新面孔 + 人气排名跃升提醒。
 
-    判定：本轮在前N 且不在 state["hot_prev"] → 新冲进；fired 按日去重（一天一次）。
-    首次运行（hot_prev 为空）只记基线不提醒，避免一上来刷屏。
-    返回 (消息行列表, 数据源标签, 新快照)；新快照由 main 在推送成功时提交。
-    异常吞掉不影响主线。
+    新面孔：本轮在前N 且不在 hot_prev；人气跃升：前 HOT_RANK_POOL 名里与
+    hot_rank_prev 比较名次，上升达到 HOT_RANK_MIN_JUMP 位，取最多的前三只。
+    两者都按 fired 当天去重；首轮只建基线不刷屏。
+    返回 (消息行列表, 数据源标签, 新前N快照, 新排名快照)；快照由 main 在
+    推送成功/无触发时提交，失败丢弃重试。异常吞掉不影响主线。
     """
     if not HOT_ENABLED:
-        return [], "", None
+        return [], "", None, None
     try:
         rows = fetch_hot_list()
     except Exception as e:
         log(f"同花顺热榜抓取失败（不影响其它信号）：{type(e).__name__}: {e}")
-        return [], "", None
+        return [], "", None, None
 
     top = rows[:HOT_TOP_N]
     if not top:
-        return [], "", None
+        return [], "", None, None
     cur_codes = [r[0] for r in top]
     prev = state.get("hot_prev") or []
     fired = state["fired"]
@@ -781,9 +787,42 @@ def run_hot(state, now):
             )
             log(f"热榜新面孔：第{rank}名 {name}({code}) 涨幅 {rise_s}")
 
+    # 人气排名跃升：复用同一份榜单，不额外发请求
+    pool = min(len(rows), max(HOT_RANK_POOL, HOT_TOP_N))
+    cur_rank = {}
+    for i, r in enumerate(rows[:pool], 1):
+        cur_rank[r[0]] = {"r": i, "n": r[1], "p": r[3]}
+    rank_snapshot = {c: {"r": v["r"], "n": v["n"]} for c, v in cur_rank.items()}
+    rank_prev = state.get("hot_rank_prev") or {}
+    if rank_prev:   # 首轮（含跨日首轮）只建基线，避免整张榜单被当成跃升
+        rises = []
+        for code, v in cur_rank.items():
+            pinfo = rank_prev.get(code)
+            if not pinfo:
+                continue   # 新进榜单由「新面孔」负责提醒，不算跃升
+            try:
+                prank = int(pinfo.get("r"))
+            except (TypeError, ValueError):
+                continue
+            rise = prank - v["r"]
+            if rise >= HOT_RANK_MIN_JUMP:
+                rises.append((rise, code, v, prank))
+        rises.sort(key=lambda x: x[0], reverse=True)
+        for rise, code, v, prank in rises[:HOT_RANK_TOP]:
+            key = f"hotrank|{code}"
+            if key in fired:
+                log(f"人气跃升 {v['n']}({code}) 今日 {fired[key]} 已提醒，跳过")
+                continue
+            fired[key] = f"{now:%H:%M:%S}"
+            lines.append(
+                f"- **人气飙升** {v['n']}（{code}）第{prank}名 → 第{v['r']}名"
+                f"（↑{rise}位），涨幅 **{_fmt_pct(v['p'])}**"
+            )
+            log(f"人气飙升：{v['n']} 第{prank}→第{v['r']}名 ↑{rise}位")
+
     # 不直接写 state：新快照随消息一起返回，由 main 在推送成功时才提交，
     # 推送失败则丢弃，下一轮用旧快照重试，避免漏报。
-    return lines, "同花顺热榜", cur_codes
+    return lines, "同花顺热榜", cur_codes, rank_snapshot
 
 
 # SECTION: 板块轮动
@@ -1073,8 +1112,9 @@ def main():
     # 同花顺热榜新面孔（每轮检查；当天每只票只提醒一次）
     hot_source = ""
     hot_snapshot = None
+    hot_rank_snapshot = None
     try:
-        hot_lines, hot_source, hot_snapshot = run_hot(state, now)
+        hot_lines, hot_source, hot_snapshot, hot_rank_snapshot = run_hot(state, now)
         hits.extend(hot_lines)
     except Exception as e:
         log(f"热榜监控异常（不影响其它信号）：{type(e).__name__}: {e}")
@@ -1094,6 +1134,8 @@ def main():
         state["sig_cursor"].update(pending_cursors)
         if hot_snapshot:
             state["hot_prev"] = hot_snapshot   # 无提醒也推进基线，避免重复判新
+        if hot_rank_snapshot is not None:
+            state["hot_rank_prev"] = hot_rank_snapshot   # 人气排名基线同步推进
         if sector_prev is not None:
             state["sector_prev"] = sector_prev   # 无提醒也推进排名基线
         if sector_top is not None:
@@ -1120,6 +1162,8 @@ def main():
         state["sig_cursor"].update(pending_cursors)
         if hot_snapshot:
             state["hot_prev"] = hot_snapshot   # 推送成功才推进热榜基线
+        if hot_rank_snapshot is not None:
+            state["hot_rank_prev"] = hot_rank_snapshot   # 人气排名基线同上
         if sector_prev is not None:
             state["sector_prev"] = sector_prev   # 推送成功才推进板块排名基线
         if sector_top is not None:
