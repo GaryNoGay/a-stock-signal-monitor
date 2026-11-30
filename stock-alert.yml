@@ -137,6 +137,8 @@ jobs:
           SECTOR_POOL: ${{ secrets.SECTOR_POOL }}
           SECTOR_JUMP: ${{ secrets.SECTOR_JUMP }}
           SECTOR_FORCE: ${{ github.event.inputs.sector_force == 'true' && '1' || '' }}
+          # 选填：热榜人气+板块轮动检查间隔（分钟，默认10=频率减半；5=恢复每轮）
+          AUX_ALERT_MINUTES: ${{ secrets.AUX_ALERT_MINUTES }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
         run: python3 stock_monitor.py

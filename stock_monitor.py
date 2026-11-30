@@ -99,8 +99,8 @@ WEBHOOK = env("DINGTALK_WEBHOOK")
 SECRET = env("DINGTALK_SECRET")
 KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 
-# 默认监控规则（兜底用）：5 只股票，价格阈值留空=只盯分时买卖信号。
-# 宙邦转债已于 2026-11-27 从监控中移除。
+# 默认监控规则（兜底用）：6 只股票，价格阈值留空=只盯分时买卖信号。
+# 宙邦转债已于 2026-11-27 从监控中移除；南大光电于 2026-11-30 加入。
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
 DEFAULT_RULES = "\n".join([
     "sz002436,兴森科技,,",
@@ -108,6 +108,7 @@ DEFAULT_RULES = "\n".join([
     "sz002463,沪电股份,,",
     "sh600183,生益科技,,",
     "sz301511,德福科技,,",
+    "sz300346,南大光电,,",
 ])
 RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
 STATE_FILE = env("STATE_FILE", "state.json")
@@ -167,6 +168,11 @@ SECTOR_TOP_N = _env_int("SECTOR_TOP_N", 3)     # 涨幅榜前三板块
 SECTOR_POOL = _env_int("SECTOR_POOL", 100)     # 只比较前 N 名，避免榜单尾部噪声
 SECTOR_JUMP = _env_int("SECTOR_JUMP", 20)      # 排名上升达到多少名算「快速上升」
 SECTOR_FORCE = env("SECTOR_FORCE") == "1"      # 强制推送一次前三（测试用）
+
+# 辅助提醒降频：热榜人气 + 板块轮动默认每 10 分钟检查一次（原来每 5 分钟一轮）。
+# cron 仍每 5 分钟触发，只是这两类提醒隔轮运行；价格阈值与分时买卖信号不受影响。
+# 设 5 = 恢复每轮检查，设 0 = 每轮检查，设 15 = 每 15 分钟。
+AUX_ALERT_MINUTES = _env_int("AUX_ALERT_MINUTES", 10)
 
 # 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
 # 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
@@ -1109,25 +1115,34 @@ def main():
     except Exception as e:
         log(f"选股异常（不影响其它信号）：{type(e).__name__}: {e}")
 
-    # 同花顺热榜新面孔（每轮检查；当天每只票只提醒一次）
+    # 热榜人气 + 板块轮动属「辅助提醒」，按 AUX_ALERT_MINUTES 降频（默认10分钟）。
+    # 手动强制运行（FORCE_RUN / SECTOR_FORCE）时照常执行，方便测试验证。
+    aux_due = (AUX_ALERT_MINUTES <= 5 or FORCE_RUN or SECTOR_FORCE
+               or now.minute % AUX_ALERT_MINUTES == 0)
+
+    # 同花顺热榜新面孔 + 人气排名跃升（降频检查；当天每只票只提醒一次）
     hot_source = ""
     hot_snapshot = None
     hot_rank_snapshot = None
-    try:
-        hot_lines, hot_source, hot_snapshot, hot_rank_snapshot = run_hot(state, now)
-        hits.extend(hot_lines)
-    except Exception as e:
-        log(f"热榜监控异常（不影响其它信号）：{type(e).__name__}: {e}")
+    if aux_due:
+        try:
+            hot_lines, hot_source, hot_snapshot, hot_rank_snapshot = run_hot(state, now)
+            hits.extend(hot_lines)
+        except Exception as e:
+            log(f"热榜监控异常（不影响其它信号）：{type(e).__name__}: {e}")
+    else:
+        log(f"本轮跳过热榜/板块轮动（每 {AUX_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
 
-    # 板块轮动：涨幅前三 + 排名快速上升（每轮检查，同一板块当天只提醒一次）
+    # 板块轮动：涨幅前三 + 排名快速上升（降频检查，同一板块当天只提醒一次）
     sector_source = ""
     sector_prev = None
     sector_top = None
-    try:
-        sector_lines, sector_source, sector_prev, sector_top = run_sector(state, now)
-        hits.extend(sector_lines)
-    except Exception as e:
-        log(f"板块轮动异常（不影响其它信号）：{type(e).__name__}: {e}")
+    if aux_due:
+        try:
+            sector_lines, sector_source, sector_prev, sector_top = run_sector(state, now)
+            hits.extend(sector_lines)
+        except Exception as e:
+            log(f"板块轮动异常（不影响其它信号）：{type(e).__name__}: {e}")
 
     if not hits:
         log("本轮无触发条件")
