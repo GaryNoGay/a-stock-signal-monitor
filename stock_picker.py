@@ -52,13 +52,26 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 MIN_FLOAT_MV = 50_0000_0000      # 50 亿
 MAX_FLOAT_MV = 2000_0000_0000    # 2000 亿
 
+def _env_num(name, default, cast=float):
+    """容空读取数值环境变量。GitHub Actions 未配的 Secret 会注入空字符串，
+    此时 os.getenv(key, default) 不会用默认值，float('') 会崩溃，故显式判空。
+    """
+    v = os.getenv(name, "")
+    if v is None or str(v).strip() == "":
+        return default
+    try:
+        return cast(v)
+    except (TypeError, ValueError):
+        return default
+
+
 # 集合竞价选股参数（可用环境变量覆盖；调度开关在 stock_monitor.py）
 # 策略核心：高开幅度适中 + 竞价放量 + 真金白银，排除一字板/过热
-AUCTION_RISE_MIN = float(os.getenv("AUCTION_RISE_MIN", "2"))        # 竞价高开下限 %
-AUCTION_RISE_MAX = float(os.getenv("AUCTION_RISE_MAX", "7"))        # 竞价高开上限 %（排除一字板/过热）
-AUCTION_VOL_RATIO_MIN = float(os.getenv("AUCTION_VOL_RATIO_MIN", "1.5"))  # 量比下限
-AUCTION_AMOUNT_MIN = float(os.getenv("AUCTION_AMOUNT_MIN", "1000")) # 竞价额下限（万元）
-AUCTION_TOP_N = int(os.getenv("AUCTION_TOP_N", "5"))                # 最多推送只数
+AUCTION_RISE_MIN = _env_num("AUCTION_RISE_MIN", 2.0)                # 竞价高开下限 %
+AUCTION_RISE_MAX = _env_num("AUCTION_RISE_MAX", 7.0)                # 竞价高开上限 %（排除一字板/过热）
+AUCTION_VOL_RATIO_MIN = _env_num("AUCTION_VOL_RATIO_MIN", 1.5)      # 量比下限
+AUCTION_AMOUNT_MIN = _env_num("AUCTION_AMOUNT_MIN", 1000.0)         # 竞价额下限（万元）
+AUCTION_TOP_N = _env_num("AUCTION_TOP_N", 5, cast=int)              # 最多推送只数
 
 # 连续三年亏损使用的年报报告期
 REPORT_DATES = ("2025-12-31", "2024-12-31", "2023-12-31")
