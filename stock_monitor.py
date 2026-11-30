@@ -34,6 +34,13 @@
                            只在 14:28-14:33 窗口内执行，其它轮次不跑
   PICKER_TIME        选填  选股触发时刻（北京时间 HH:MM），默认 14:30
   PICKER_FORCE       选填  设为 1 时无视时间窗口立即选股（仅调试用）
+  AUCTION_ENABLED    选填  设为 0 关闭集合竞价选股（默认开启）
+  AUCTION_TIME       选填  竞价快照抓取时刻（北京时间 HH:MM），默认 09:30（撮合后）
+  AUCTION_FORCE      选填  设为 1 时无视时间窗口立即抓竞价快照（仅调试用）
+  AUCTION_RISE_MIN   选填  竞价高开下限%，默认 2；AUCTION_RISE_MAX 上限%，默认 7
+  AUCTION_VOL_RATIO_MIN 选填 竞价量比下限，默认 1.5
+  AUCTION_AMOUNT_MIN 选填  竞价成交额下限（万元），默认 1000
+  AUCTION_TOP_N      选填  竞价选股最多推送只数，默认 5
   LEVEL_ENABLED      选填  设为 0 关闭 14:45 压力支撑位计算（默认开启）；
                            只在 LEVEL_TIME 附近 ±3 分钟窗口内执行
   LEVEL_TIME         选填  压力支撑计算时刻，默认 14:45
@@ -118,6 +125,11 @@ FORCE_RUN = env("FORCE_RUN") == "1"
 PICKER_ENABLED = env("PICKER_ENABLED") == "1"
 PICKER_TIME = env("PICKER_TIME", "14:30")
 PICKER_FORCE = env("PICKER_FORCE") == "1"
+
+# 集合竞价选股：默认开启，仅在 AUCTION_TIME 附近 ±3 分钟那轮执行（每天一次）
+AUCTION_ENABLED = env("AUCTION_ENABLED", "1") != "0"
+AUCTION_TIME = env("AUCTION_TIME", "09:30")
+AUCTION_FORCE = env("AUCTION_FORCE") == "1"
 
 # 压力/支撑位计算：默认开启，仅在 14:45 那轮执行（显式设 0 才关闭）
 LEVEL_ENABLED = env("LEVEL_ENABLED", "1") != "0"
@@ -951,6 +963,57 @@ def run_sector(state, now):
     return lines, f"东方财富{label}轮动", new_prev, top_codes
 
 
+def run_auction(now, state):
+    """早盘集合竞价选股：仅在 AUCTION_TIME 附近 ±3 分钟那轮执行，每天一次。
+
+    用 fired 里的 `auction|日期` 键按日去重；抓取失败/推送失败都不标记，
+    下一轮会重试。任何异常都吞掉，绝不影响价格/分时主线。
+    返回 (消息行列表, 数据源标签)。
+    """
+    if not AUCTION_ENABLED and not AUCTION_FORCE:
+        return [], ""
+    if not AUCTION_FORCE:
+        try:
+            hh, mm = (int(x) for x in AUCTION_TIME.split(":"))
+            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if abs((now - target).total_seconds()) > 180:
+                return [], ""
+        except Exception:
+            return [], ""
+    day_key = f"auction|{now:%Y-%m-%d}"
+    if not AUCTION_FORCE and day_key in state["fired"]:
+        return [], ""      # 今天已经推送过竞价选股
+
+    log(f"启动集合竞价选股（高开 {stock_picker.AUCTION_RISE_MIN}~"
+        f"{stock_picker.AUCTION_RISE_MAX}%、量比≥{stock_picker.AUCTION_VOL_RATIO_MIN}、"
+        f"竞价额≥{stock_picker.AUCTION_AMOUNT_MIN:.0f}万、"
+        f"市值50-2000亿，剔除ST/科创/北证）…")
+    try:
+        hits, stats = stock_picker.pick_auction()
+    except Exception as e:
+        log(f"集合竞价选股异常（不影响其它信号）：{type(e).__name__}: {e}")
+        return [], ""
+    log(f"竞价选股完成：全市场 {stats.get('total', '?')} → 市值 "
+        f"{stats.get('after_mv', '?')} → 高开 {stats.get('after_rise', '?')} → "
+        f"放量 {stats.get('after_ratio', '?')} → 竞价额 {stats.get('after_amount', '?')}，"
+        f"命中 {len(hits)} 只")
+
+    # 抓到就标记当天已执行（推送成功与否由 main 的 fired 快照回滚兜底）
+    state["fired"][day_key] = f"{now:%H:%M:%S}"
+    lines = []
+    if not hits:
+        lines.append("- **集合竞价选股**：今日无标的符合竞价放量高开条件")
+        return lines, "东财竞价快照"
+
+    for h in hits:
+        lines.append(
+            f"- **竞价选股** {h['name']}（{h['code'].upper()}）"
+            f"竞价高开 **{h['auction_rise']:+.2f}%**，量比 {h['vol_ratio']:.2f}，"
+            f"竞价额 {h['amount_wan']}万，流通市值 {h['mv_yi']}亿"
+        )
+    return lines, "东财竞价快照"
+
+
 def run_picker(now, state):
     """按时间窗口决定是否执行全市场选股，返回 (消息行列表, 数据源标签)。
     仅在 PICKER_ENABLED=1 且（命中 PICKER_TIME 附近 ±3 分钟 或 PICKER_FORCE）时运行。
@@ -1115,6 +1178,14 @@ def main():
     except Exception as e:
         log(f"选股异常（不影响其它信号）：{type(e).__name__}: {e}")
 
+    # 集合竞价选股（仅 09:30 那轮；与日线选股共用同一条钉钉消息）
+    auction_source = ""
+    try:
+        auction_lines, auction_source = run_auction(now, state)
+        hits.extend(auction_lines)
+    except Exception as e:
+        log(f"竞价选股异常（不影响其它信号）：{type(e).__name__}: {e}")
+
     # 热榜人气 + 板块轮动属「辅助提醒」，按 AUX_ALERT_MINUTES 降频（默认10分钟）。
     # 手动强制运行（FORCE_RUN / SECTOR_FORCE）时照常执行，方便测试验证。
     aux_due = (AUX_ALERT_MINUTES <= 5 or FORCE_RUN or SECTOR_FORCE
@@ -1164,6 +1235,8 @@ def main():
         src_label += f"＋{level_source}"
     if picker_source:
         src_label += f"＋{picker_source}"
+    if auction_source:
+        src_label += f"＋{auction_source}"
     if hot_source:
         src_label += f"＋{hot_source}"
     if sector_source:

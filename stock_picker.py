@@ -19,7 +19,7 @@
 
 新增过滤（用户 2026-11-20 要求）
 --------------------------------
-  流通市值 50 亿 ~ 1000 亿（东财 f21，单位元，50e8 <= f21 <= 1000e8）
+  流通市值 50 亿 ~ 2000 亿（东财 f21，单位元，50e8 <= f21 <= 2000e8）
   剔除连续三年亏损：2023 / 2024 / 2025 三个年报归母净利润均 < 0
 
 数据接口（公开、无鉴权）
@@ -34,7 +34,9 @@
   仍是浮动最新价，故"收盘突破"实为"当前价突破"，盘中可能突破后回落。
 """
 
+import os
 import json
+import math
 import time
 import random
 import urllib.request
@@ -48,7 +50,15 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 # 流通市值区间（元）
 MIN_FLOAT_MV = 50_0000_0000      # 50 亿
-MAX_FLOAT_MV = 1000_0000_0000    # 1000 亿
+MAX_FLOAT_MV = 2000_0000_0000    # 2000 亿
+
+# 集合竞价选股参数（可用环境变量覆盖；调度开关在 stock_monitor.py）
+# 策略核心：高开幅度适中 + 竞价放量 + 真金白银，排除一字板/过热
+AUCTION_RISE_MIN = float(os.getenv("AUCTION_RISE_MIN", "2"))        # 竞价高开下限 %
+AUCTION_RISE_MAX = float(os.getenv("AUCTION_RISE_MAX", "7"))        # 竞价高开上限 %（排除一字板/过热）
+AUCTION_VOL_RATIO_MIN = float(os.getenv("AUCTION_VOL_RATIO_MIN", "1.5"))  # 量比下限
+AUCTION_AMOUNT_MIN = float(os.getenv("AUCTION_AMOUNT_MIN", "1000")) # 竞价额下限（万元）
+AUCTION_TOP_N = int(os.getenv("AUCTION_TOP_N", "5"))                # 最多推送只数
 
 # 连续三年亏损使用的年报报告期
 REPORT_DATES = ("2025-12-31", "2024-12-31", "2023-12-31")
@@ -145,7 +155,7 @@ def fetch_universe():
             and not r["plain"].startswith("8")]
     after_formula = len(kept)
 
-    #  新增：流通市值 50 亿 ~ 1000 亿
+    #  新增：流通市值 50 亿 ~ 2000 亿
     kept = [r for r in kept
             if r["float_mv"] is not None
             and MIN_FLOAT_MV <= r["float_mv"] <= MAX_FLOAT_MV]
@@ -314,7 +324,7 @@ def pick(limit=None):
     universe, counts = fetch_universe()
     stats.update(counts)
     log(f"全市场 {counts['total']} 只 → 公式过滤后 {counts['after_formula']} → "
-        f"市值 50~1000 亿后 {counts['after_mv']} 只")
+        f"市值 50~2000 亿后 {counts['after_mv']} 只")
 
     loss, year_counts = fetch_loss_set()
     stats["loss_all"] = len(loss)
@@ -349,6 +359,109 @@ def pick(limit=None):
     log(f"扫描完成：{len(universe)} 只，命中 {len(hits)} 只"
         + (f"（{no_bar} 只取数异常）" if no_bar else ""))
     return hits, stats
+
+
+def _fetch_auction_page(pn, retries=4):
+    """拉一页集合竞价快照（含今开/昨收/量比/成交额）。
+    东财 clist 高并发容易被临时断连，带指数退避重试。
+    """
+    url = ("https://push2.eastmoney.com/api/qt/clist/get"
+           f"?pn={pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f6"
+           "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+           "&fields=f12,f14,f2,f3,f5,f6,f10,f17,f18,f21")
+    for i in range(retries):
+        try:
+            d = json.loads(http_get(url, "https://quote.eastmoney.com/", timeout=15))
+            return (d.get("data") or {}).get("diff") or []
+        except Exception:
+            if i < retries - 1:
+                time.sleep(0.6 * (2 ** i) + random.random() * 0.3)
+    return []
+
+
+def pick_auction():
+    """早盘集合竞价选股：高开幅度适中 + 竞价放量 + 成交额足够。
+
+    竞价时点说明（9:25-9:30）：
+      9:25 集合竞价撮合出「今开价」(f17)，f2 现价此刻=今开，f6 成交额=竞价额，
+      f10 量比=竞价量比（相对过去5日同期）。9:30 开盘后这些值迅速变化，
+      因此本函数只在 AUCTION_TIME 附近那轮调用，抓到的就是竞价快照。
+
+    筛选链（全部可在环境变量调）：
+      1) 全市场 A 股，剔除 ST / 退市 / 科创688 / 北证8开头
+      2) 流通市值 50~2000 亿
+      3) 竞价高开 AUCTION_RISE_MIN%~AUCTION_RISE_MAX%（排除低开与一字板过热）
+      4) 量比 >= AUCTION_VOL_RATIO_MIN（竞价放量）
+      5) 竞价成交额 >= AUCTION_AMOUNT_MIN 万元（真金白银，防小单虚拉）
+      6) 按竞价额降序取前 AUCTION_TOP_N 只
+
+    返回 (命中列表, 统计)。异常逐页吞掉，不影响其它功能。
+    """
+    rows = []
+    # 竞价接口限流敏感：并发降到 8（日线选股用的是另一个域名，不受影响）
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futures = {ex.submit(_fetch_auction_page, pn): pn for pn in range(1, 61)}
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                diff = fut.result()
+            except Exception:
+                continue
+            for x in diff:
+                code = str(x.get("f12") or "")
+                name = str(x.get("f14") or "")
+                def num(k):
+                    v = x.get(k)
+                    return float(v) if isinstance(v, (int, float)) else None
+                rows.append({
+                    "code": ("sh" if code.startswith("6") else "sz") + code,
+                    "plain": code, "name": name,
+                    "open": num("f17"), "prev": num("f18"),
+                    "price": num("f2"), "chg": num("f3"),
+                    "vol": num("f5"), "amount": num("f6"),
+                    "vol_ratio": num("f10"), "float_mv": num("f21"),
+                })
+    stats = {"total": len(rows)}
+
+    # 1) 基础过滤：ST / 退市 / 科创 / 北证
+    kept = [r for r in rows
+            if "ST" not in r["name"].upper()
+            and "退" not in r["name"]
+            and not r["plain"].startswith("688")
+            and not r["plain"].startswith("8")]
+    stats["after_formula"] = len(kept)
+
+    # 2) 流通市值 50~2000 亿
+    kept = [r for r in kept
+            if r["float_mv"] is not None
+            and MIN_FLOAT_MV <= r["float_mv"] <= MAX_FLOAT_MV]
+    stats["after_mv"] = len(kept)
+
+    # 3) 竞价高开幅度（用今开/昨收算，9:25 定格不受盘中波动影响）
+    def rise(r):
+        if r["open"] and r["prev"] and r["prev"] > 0:
+            return (r["open"] / r["prev"] - 1) * 100
+        return None
+    kept = [r for r in kept
+            if rise(r) is not None and AUCTION_RISE_MIN <= rise(r) <= AUCTION_RISE_MAX]
+    stats["after_rise"] = len(kept)
+
+    # 4) 量比放量
+    kept = [r for r in kept
+            if r["vol_ratio"] is not None and r["vol_ratio"] >= AUCTION_VOL_RATIO_MIN]
+    stats["after_ratio"] = len(kept)
+
+    # 5) 竞价成交额（万元）
+    kept = [r for r in kept
+            if r["amount"] is not None and r["amount"] / 1e4 >= AUCTION_AMOUNT_MIN]
+    stats["after_amount"] = len(kept)
+
+    # 补齐展示字段并排序：竞价额大的在前（资金最认可）
+    for r in kept:
+        r["auction_rise"] = round(rise(r), 2)
+        r["amount_wan"] = round(r["amount"] / 1e4)
+        r["mv_yi"] = round(r["float_mv"] / 1e8)
+    kept.sort(key=lambda r: r["amount"], reverse=True)
+    return kept[:AUCTION_TOP_N], stats
 
 
 if __name__ == "__main__":
