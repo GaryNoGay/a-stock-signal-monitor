@@ -1040,7 +1040,7 @@ def run_picker(now, state):
         if not (930 <= t <= 1130 or 1300 <= t <= 1500):
             return [], ""
 
-    log("启动全市场选股（日线突破+回踩，市值50-1000亿，剔除连续三年亏损）…")
+    log("启动全市场选股（日线突破+回踩，市值50-2000亿，剔除连续三年亏损，按RPS取前N）…")
     try:
         hits, stats = stock_picker.pick()
     except Exception as e:
@@ -1063,9 +1063,11 @@ def run_picker(now, state):
     for h in hits:
         detail = ("当日放量突破" if h["signal"] == "突破"
                   else "突破后第 %s 天回踩" % h["days"])
+        rps = h.get("rps")
+        rps_s = f"，RPS **{rps}**" if rps is not None else ""
         lines.append(
             f"- **选股·{h['signal']}** {h['name']}（{h['code'].upper()}）"
-            f"现价 **{h['price']:.2f}**，突破位 {h['level']:.2f}，{detail}"
+            f"现价 **{h['price']:.2f}**，突破位 {h['level']:.2f}，{detail}{rps_s}"
         )
     return lines, "东财日K线"
 

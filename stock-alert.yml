@@ -124,6 +124,11 @@ jobs:
           PICKER_ENABLED: ${{ secrets.PICKER_ENABLED }}
           PICKER_TIME: ${{ secrets.PICKER_TIME }}
           PICKER_FORCE: ${{ github.event.inputs.picker_force == 'true' && '1' || '' }}
+          # 选填：14:30选股按 RPS 取前N（默认开启，过去50日涨幅横截面百分位）
+          RPS_ENABLED: ${{ secrets.RPS_ENABLED }}
+          RPS_PERIOD: ${{ secrets.RPS_PERIOD }}
+          RPS_TOP_N: ${{ secrets.RPS_TOP_N }}
+          RPS_MIN: ${{ secrets.RPS_MIN }}
           # 选填：早盘集合竞价选股（默认开启，09:30 那轮抓快照，每天一次）
           AUCTION_ENABLED: ${{ secrets.AUCTION_ENABLED }}
           AUCTION_TIME: ${{ secrets.AUCTION_TIME }}

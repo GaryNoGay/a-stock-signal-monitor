@@ -73,6 +73,12 @@ AUCTION_VOL_RATIO_MIN = _env_num("AUCTION_VOL_RATIO_MIN", 1.5)      # 量比下�
 AUCTION_AMOUNT_MIN = _env_num("AUCTION_AMOUNT_MIN", 1000.0)         # 竞价额下限（万元）
 AUCTION_TOP_N = _env_num("AUCTION_TOP_N", 5, cast=int)              # 最多推送只数
 
+# 14:30 选股的 RPS（相对价格强度）排序：默认开启，按过去 N 日涨幅的横截面百分位排名取前几只
+RPS_ENABLED = os.getenv("RPS_ENABLED", "1").strip() != "0"
+RPS_PERIOD = _env_num("RPS_PERIOD", 50, cast=int)      # RPS 回看交易日数（默认50日≈2.5个月）
+RPS_TOP_N = _env_num("RPS_TOP_N", 5, cast=int)         # 按 RPS 取前 N 只（默认5）
+RPS_MIN = _env_num("RPS_MIN", 0.0)                     # RPS 最低门槛（0=不设，仅排序取前N）
+
 # 连续三年亏损使用的年报报告期
 REPORT_DATES = ("2025-12-31", "2024-12-31", "2023-12-31")
 
@@ -319,16 +325,32 @@ def evaluate(bars):
     return None
 
 
+def change_over(bars, period):
+    """过去 period 根 K 线的涨幅（%），用于 RPS 横截面排名。数据不足返回 None。"""
+    if len(bars) <= period:
+        return None
+    base = bars[-1 - period]["c"]
+    last = bars[-1]["c"]
+    if not base or base <= 0:
+        return None
+    return (last / base - 1) * 100
+
+
 def _worker(stock):
-    """单只扫描；任何异常都吞掉，保证一只失败不影响全市场"""
+    """单只扫描；返回 (命中dict或None, 区间涨幅或None)。
+    涨幅对每只票都算（供 RPS 排名用），异常吞掉不影响全市场。"""
     try:
         bars = fetch_daily(stock["code"])
+        chg = change_over(bars, RPS_PERIOD) if RPS_ENABLED else None
         hit = evaluate(bars)
         if hit:
-            return dict(stock, **hit)
+            hit = dict(stock, **hit)   # 并入 code/name/price 等基础信息
+            hit["_chg"] = chg
+            return hit, chg
+        return None, chg
     except Exception as e:
         log(f"扫描 {stock['code']} 异常：{type(e).__name__}: {e}")
-    return None
+    return None, None
 
 
 def pick(limit=None):
@@ -356,21 +378,52 @@ def pick(limit=None):
         universe = universe[:limit]
 
     hits = []
+    all_changes = []    # 全池每只票的区间涨幅，供 RPS 横截面排名
     no_bar = 0          # 真正取不到 K 线的（数据源问题）
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futures = [ex.submit(_worker, s) for s in universe]
         for fut in concurrent.futures.as_completed(futures):
             try:
-                res = fut.result()
+                hit, chg = fut.result()
             except Exception as e:
-                res = None
+                hit, chg = None, None
                 no_bar += 1
                 log(f"任务异常：{type(e).__name__}: {e}")
-            if res:
-                hits.append(res)
+            if RPS_ENABLED and chg is not None:
+                all_changes.append(chg)
+            if hit:
+                hits.append(hit)
     stats["no_bar"] = no_bar
     log(f"扫描完成：{len(universe)} 只，命中 {len(hits)} 只"
         + (f"（{no_bar} 只取数异常）" if no_bar else ""))
+
+    # RPS：把每只命中票的区间涨幅，换算成它在全池里的百分位（0~100，越高越强）
+    if RPS_ENABLED and all_changes:
+        all_changes.sort()
+        m = len(all_changes)
+        import bisect
+        for h in hits:
+            chg = h.pop("_chg", None)
+            if chg is None:
+                h["rps"] = None
+            else:
+                # 百分位 = 涨幅低于等于自己的股票占比，取 1~99（欧奈尔口径）
+                rank = bisect.bisect_right(all_changes, chg)
+                h["rps"] = max(1, min(99, round(rank / m * 100)))
+        # 按 RPS 降序（无 RPS 的排最后），过滤门槛，取前 N
+        hits.sort(key=lambda h: (-1 if h.get("rps") is None else h["rps"]), reverse=True)
+        if RPS_MIN > 0:
+            hits = [h for h in hits if h.get("rps") is not None and h["rps"] >= RPS_MIN]
+        before = len(hits)
+        hits = hits[:RPS_TOP_N]
+        stats.update(rps_pool=m, rps_before=before, rps_after=len(hits))
+        log(f"RPS 排序（基于 {m} 只票过去 {RPS_PERIOD} 日涨幅百分位）："
+            f"{before} 只 → 取前 {len(hits)} 只"
+            + (f"（门槛 RPS≥{RPS_MIN:g}）" if RPS_MIN > 0 else ""))
+    else:
+        for h in hits:
+            h.pop("_chg", None)
+            h["rps"] = None
     return hits, stats
 
 
