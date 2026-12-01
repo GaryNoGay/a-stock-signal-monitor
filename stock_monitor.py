@@ -184,6 +184,7 @@ SECTOR_TYPE = env("SECTOR_TYPE", "industry")   # industry / concept
 SECTOR_TOP_N = _env_int("SECTOR_TOP_N", 3)     # 涨幅榜前三板块
 SECTOR_POOL = _env_int("SECTOR_POOL", 100)     # 只比较前 N 名，避免榜单尾部噪声
 SECTOR_JUMP = _env_int("SECTOR_JUMP", 20)      # 排名上升达到多少名算「快速上升」
+SECTOR_LEADER_N = _env_int("SECTOR_LEADER_N", 3)  # 板块跃升时展示涨幅前几只领涨个股及涨幅
 SECTOR_FORCE = env("SECTOR_FORCE") == "1"      # 强制推送一次前三（测试用）
 
 # 辅助提醒降频：热榜人气 + 板块轮动默认每 10 分钟检查一次（原来每 5 分钟一轮）。
@@ -875,6 +876,32 @@ def fetch_sector_ranks():
     return out
 
 
+SECTOR_LEADERS_URL = ("https://push2.eastmoney.com/api/qt/clist/get"
+                      "?pn=1&pz={n}&po=1&np=1&fltt=2&invt=2&fid=f3"
+                      "&fs=b:{code}&fields=f12,f14,f3")
+
+
+def fetch_sector_leaders(code, n=None):
+    """查某板块内涨幅前 n 只个股，返回 [(名称, 涨幅%), ...]；失败返回空列表。
+    板块榜单接口的 f128 只给 1 只领涨股且无涨幅，故用板块成分股榜取前三。
+    """
+    n = n or SECTOR_LEADER_N
+    try:
+        url = SECTOR_LEADERS_URL.format(code=code, n=n)
+        raw = _http_get(url, timeout=10)
+        diff = ((json.loads(raw.decode("utf-8", "ignore")).get("data") or {}).get("diff")) or []
+        out = []
+        for x in diff:
+            name = str(x.get("f14") or "").strip()
+            if not name:
+                continue
+            out.append((name, _num(x.get("f3"))))
+        return out[:n]
+    except Exception as e:
+        log(f"板块领涨股抓取失败 {code}：{type(e).__name__}: {e}")
+        return []
+
+
 def _fmt_pct(v):
     try:
         return f"{float(v):+.2f}%"
@@ -956,12 +983,18 @@ def run_sector(state, now):
             continue
         fired[key] = f"{now:%H:%M:%S}"
         arrow = f"第{prank}名 → 第{info['r']}名" if prank else f"进入第{info['r']}名"
+        # 板块内涨幅前三领涨股（含各自涨幅），失败则回退到榜单自带的 f128 领涨股名
+        leaders = fetch_sector_leaders(code, SECTOR_LEADER_N)
+        if leaders:
+            lead_text = "、".join(f"{nm}({_fmt_pct(pct)})" for nm, pct in leaders)
+        else:
+            lead_text = info["l"] or ""
         lines.append(
             f"- **板块跃升** {info['n']}：{arrow}（{desc}），"
             f"涨幅 **{_fmt_pct(info['p'])}**"
-            + (f"，领涨 {info['l']}" if info['l'] else "")
+            + (f"，领涨 {lead_text}" if lead_text else "")
         )
-        log(f"板块跃升：{info['n']} {arrow} {desc}")
+        log(f"板块跃升：{info['n']} {arrow} {desc}，领涨 {lead_text}")
 
     new_prev = {code: {"r": info["r"], "n": info["n"], "p": info["p"]}
                 for code, info in cur.items()}

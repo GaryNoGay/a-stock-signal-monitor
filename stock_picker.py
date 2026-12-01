@@ -95,7 +95,7 @@ RPS_RISE_TOP_N = _env_num("RPS_RISE_TOP_N", 5, cast=int)       # 取跃升最快
 # 默认区间 79~94：低于79不够强，≥95视为过热剔除。区间内按 RPS 降序取前 N 只。
 # 复用同一批日 K 涨幅数据，不额外发请求。
 RPS_LEADER_ENABLED = os.getenv("RPS_LEADER_ENABLED", "1").strip() != "0"
-RPS_LEADER_N = _env_num("RPS_LEADER_N", 10, cast=int)          # 区间内最多取几只，默认10
+RPS_LEADER_N = _env_num("RPS_LEADER_N", 5, cast=int)           # 区间内最多取几只，默认5（与另外两组一致）
 RPS_BAND_MIN = _env_num("RPS_BAND_MIN", 79, cast=int)          # 区间下限（含）
 RPS_BAND_MAX = _env_num("RPS_BAND_MAX", 95, cast=int)          # 区间上限（不含），≥95 算过热
 

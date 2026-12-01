@@ -170,6 +170,7 @@ jobs:
           SECTOR_TOP_N: ${{ secrets.SECTOR_TOP_N }}
           SECTOR_POOL: ${{ secrets.SECTOR_POOL }}
           SECTOR_JUMP: ${{ secrets.SECTOR_JUMP }}
+          SECTOR_LEADER_N: ${{ secrets.SECTOR_LEADER_N }}
           SECTOR_FORCE: ${{ github.event.inputs.sector_force == 'true' && '1' || '' }}
           # 选填：热榜人气+板块轮动检查间隔（分钟，默认10=频率减半；5=恢复每轮）
           AUX_ALERT_MINUTES: ${{ secrets.AUX_ALERT_MINUTES }}
