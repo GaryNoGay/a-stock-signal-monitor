@@ -507,7 +507,8 @@ def pick(limit=None):
 
     # RPS 强势区间（原前N名改造）：同一池子、同一批涨幅，算每只票的区间涨幅百分位，
     # 只留 RPS 落在 [RPS_BAND_MIN, RPS_BAND_MAX) 的「次强」票（剔除 ≥95 的过热票），
-    # 区间内按 RPS 降序取前 N。不要求突破/回踩命中，不增加网络请求。
+    # 区间内按 RPS 升序取最低的 N 只（用户要求：不要区间里分数最高的，要刚过线的次强票）。
+    # 不要求突破/回踩命中，不增加网络请求。
     leader_hits = []
     if RPS_LEADER_ENABLED and len(leader_rows) >= 100:
         import bisect
@@ -519,13 +520,13 @@ def pick(limit=None):
             r["pool"] = m
         in_band = [r for r in leader_rows
                    if r.get("price") and RPS_BAND_MIN <= r["rps"] < RPS_BAND_MAX]
-        in_band.sort(key=lambda r: (r["rps"], r["chg"]), reverse=True)
+        in_band.sort(key=lambda r: (r["rps"], r["chg"]))   # 升序：取区间内分数最低的 N 只
         leader_hits = in_band[:RPS_LEADER_N]
         stats.update(rps_leader_pool=m, rps_leader_after=len(leader_hits),
                      rps_band_min=RPS_BAND_MIN, rps_band_max=RPS_BAND_MAX,
                      rps_band_candidates=len(in_band))
         log(f"RPS 强势区间 [{RPS_BAND_MIN},{RPS_BAND_MAX})（{m} 只票过去 {RPS_PERIOD} 日涨幅百分位）："
-            f"区间内 {len(in_band)} 只 → 取前 {len(leader_hits)} 只")
+            f"区间内 {len(in_band)} 只 → 取分数最低的 {len(leader_hits)} 只")
     stats["rps_leader_hits"] = leader_hits
     return hits, stats
 

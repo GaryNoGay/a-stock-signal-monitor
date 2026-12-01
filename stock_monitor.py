@@ -1122,8 +1122,8 @@ def run_picker(now, state):
         lo, hi = stock_picker.RPS_BAND_MIN, stock_picker.RPS_BAND_MAX
         lines.append(
             f"- **选股·RPS强势区间 {lo}~{hi-1}（{len(leader_hits)}只）**"
-            f"（全市场过去 {stock_picker.RPS_PERIOD} 日相对强度排名 {lo}~{hi-1} 的次强票；"
-            f"RPS≥{hi} 算过热已剔除；"
+            f"（全市场过去 {stock_picker.RPS_PERIOD} 日相对强度排名 {lo}~{hi-1}、"
+            f"分数最低的 {len(leader_hits)} 只；RPS≥{hi} 算过热已剔除；"
             "已剔除ST/科创/北证/连续三年亏损，市值50-2000亿）："
         )
         for i, h in enumerate(leader_hits, 1):
