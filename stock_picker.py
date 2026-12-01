@@ -86,6 +86,11 @@ RPS_RISE_LOOKBACK = _env_num("RPS_RISE_LOOKBACK", 5, cast=int)  # 对比几个�
 RPS_RISE_MIN = _env_num("RPS_RISE_MIN", 20.0)          # RPS 至少上升多少位，默认20
 RPS_RISE_TOP_N = _env_num("RPS_RISE_TOP_N", 5, cast=int)       # 取跃升最快前 N 只
 
+# 14:30 选股第三组：全市场 RPS 前 N 名（相对强度最强的领涨股）
+# 复用同一批日 K 的涨幅数据，不额外发请求；默认取前 10 名
+RPS_LEADER_ENABLED = os.getenv("RPS_LEADER_ENABLED", "1").strip() != "0"
+RPS_LEADER_N = _env_num("RPS_LEADER_N", 10, cast=int)          # 默认前 10 名
+
 # 连续三年亏损使用的年报报告期
 REPORT_DATES = ("2025-12-31", "2024-12-31", "2023-12-31")
 
@@ -369,7 +374,7 @@ def _worker(stock):
     两种涨幅对每只票都算（供 RPS 排名 / RPS 跃升用），异常吞掉不影响全市场。"""
     try:
         bars = fetch_daily(stock["code"])
-        need_chg = RPS_ENABLED or RPS_RISE_ENABLED
+        need_chg = RPS_ENABLED or RPS_RISE_ENABLED or RPS_LEADER_ENABLED
         chg = change_over(bars, RPS_PERIOD) if need_chg else None
         prev = change_over(bars, RPS_PERIOD, RPS_RISE_LOOKBACK) if RPS_RISE_ENABLED else None
         price = bars[-1]["c"] if bars else None
@@ -412,6 +417,7 @@ def pick(limit=None):
     all_changes = []    # 全池每只票的当前区间涨幅，供 RPS 横截面排名
     all_prev = []       # 全池每只票的 N 日前区间涨幅，供历史 RPS 横截面排名
     rise_rows = []      # 每只票 (code, name, price, 当前涨幅, N日前涨幅)，供 RPS 跃升排名
+    leader_rows = []    # 全池每只票的 (code, name, price, 当前涨幅)，供 RPS 前N名横截面排名
     no_bar = 0          # 真正取不到 K 线的（数据源问题）
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futures = {ex.submit(_worker, s): s for s in universe}
@@ -423,8 +429,11 @@ def pick(limit=None):
                 hit, chg, prev, price = None, None, None, None
                 no_bar += 1
                 log(f"任务异常：{type(e).__name__}: {e}")
-            if RPS_ENABLED and chg is not None:
+            if (RPS_ENABLED or RPS_LEADER_ENABLED) and chg is not None:
                 all_changes.append(chg)
+            if RPS_LEADER_ENABLED and chg is not None:
+                leader_rows.append({"code": stock["code"], "name": stock["name"],
+                                    "price": price, "chg": chg})
             if RPS_RISE_ENABLED and chg is not None and prev is not None:
                 all_prev.append(prev)
                 rise_rows.append({"code": stock["code"], "name": stock["name"],
@@ -487,6 +496,25 @@ def pick(limit=None):
         log(f"RPS 跃升（对比 {RPS_RISE_LOOKBACK} 个交易日前，{m} 只票 × 两次百分位）："
             f"{before} 只上升≥{RPS_RISE_MIN:g}位 → 取前 {len(rise_hits)} 只")
     stats["rise_hits"] = rise_hits
+
+    # RPS 前N名：同一池子、同一批涨幅，按当前区间涨幅百分位降序取前 N。
+    # 与上面两组独立：这里排的是「全市场最强的票」，不要求突破/回踩命中。
+    leader_hits = []
+    if RPS_LEADER_ENABLED and len(leader_rows) >= 100:
+        import bisect
+        chg_sorted = sorted(r["chg"] for r in leader_rows)
+        m = len(leader_rows)
+        for r in leader_rows:
+            r["rps"] = max(1, min(99, round(bisect.bisect_right(chg_sorted, r["chg"]) / m * 100)))
+            r["rank"] = m - bisect.bisect_right(chg_sorted, r["chg"]) + 1
+            r["pool"] = m
+        leader_hits = [r for r in leader_rows if r.get("price")]
+        leader_hits.sort(key=lambda r: (r["rps"], r["chg"]), reverse=True)
+        leader_hits = leader_hits[:RPS_LEADER_N]
+        stats.update(rps_leader_pool=m, rps_leader_after=len(leader_hits))
+        log(f"RPS 前{RPS_LEADER_N}名（{m} 只票过去 {RPS_PERIOD} 日涨幅百分位）："
+            f"取前 {len(leader_hits)} 只")
+    stats["rps_leader_hits"] = leader_hits
     return hits, stats
 
 

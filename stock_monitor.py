@@ -1047,7 +1047,8 @@ def run_picker(now, state):
         log(f"全市场选股异常（不影响价格/分时监控）：{type(e).__name__}: {e}")
         return [], ""
     log(f"选股完成：{stats.get('after_loss', '?')} 只扫描，突破/回踩命中 {len(hits)} 只，"
-        f"RPS 跃升 {len(stats.get('rise_hits') or [])} 只")
+        f"RPS 跃升 {len(stats.get('rise_hits') or [])} 只，"
+        f"RPS 前{stock_picker.RPS_LEADER_N}名 {len(stats.get('rps_leader_hits') or [])} 只")
 
     # 连续入选追踪 + 自动加入监控（异常不影响选股展示）
     lines = []
@@ -1058,8 +1059,9 @@ def run_picker(now, state):
         log(f"选股连续追踪异常（不影响选股展示）：{type(e).__name__}: {e}")
 
     rise_hits = stats.get("rise_hits") or []
-    if not hits and not rise_hits:
-        lines.append("- **全市场选股**：今日无标的命中突破/回踩或 RPS 跃升条件")
+    leader_hits = stats.get("rps_leader_hits") or []
+    if not hits and not rise_hits and not leader_hits:
+        lines.append("- **全市场选股**：今日无标的命中突破/回踩、RPS 跃升或 RPS 前排条件")
         return lines, "东财日K线"
 
     for h in hits:
@@ -1080,6 +1082,20 @@ def run_picker(now, state):
             lines.append(
                 f"  - {h['name']}（{h['code'].upper()}）现价 **{h['price']:.2f}**，"
                 f"RPS {h['rps_prev']} → **{h['rps_now']}**（↑{h['rise']}位）"
+            )
+
+    # 第三组：全市场 RPS 前10名（相对强度最强的领涨股，与上面两组独立）
+    if leader_hits:
+        lines.append(
+            f"- **选股·RPS前{len(leader_hits)}名**"
+            f"（全市场过去 {stock_picker.RPS_PERIOD} 日相对强度最强；"
+            "已剔除ST/科创/北证/连续三年亏损，市值50-2000亿）："
+        )
+        for i, h in enumerate(leader_hits, 1):
+            lines.append(
+                f"  - 第{h.get('rank', i)}名 {h['name']}（{h['code'].upper()}）"
+                f"现价 **{h['price']:.2f}**，RPS **{h['rps']}**，"
+                f"{stock_picker.RPS_PERIOD}日涨幅 **{h['chg']:+.1f}%**"
             )
     return lines, "东财日K线"
 

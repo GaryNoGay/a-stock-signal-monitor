@@ -134,6 +134,9 @@ jobs:
           RPS_RISE_LOOKBACK: ${{ secrets.RPS_RISE_LOOKBACK }}
           RPS_RISE_MIN: ${{ secrets.RPS_RISE_MIN }}
           RPS_RISE_TOP_N: ${{ secrets.RPS_RISE_TOP_N }}
+          # 选填：14:30选股第三组——全市场RPS前N名（默认开启，默认前10名）
+          RPS_LEADER_ENABLED: ${{ secrets.RPS_LEADER_ENABLED }}
+          RPS_LEADER_N: ${{ secrets.RPS_LEADER_N }}
           # 选填：早盘集合竞价选股（默认开启，09:30 那轮抓快照，每天一次）
           AUCTION_ENABLED: ${{ secrets.AUCTION_ENABLED }}
           AUCTION_TIME: ${{ secrets.AUCTION_TIME }}
