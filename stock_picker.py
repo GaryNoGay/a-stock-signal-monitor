@@ -74,8 +74,12 @@ AUCTION_AMOUNT_MIN = _env_num("AUCTION_AMOUNT_MIN", 1000.0)         # 竞价额�
 AUCTION_TOP_N = _env_num("AUCTION_TOP_N", 5, cast=int)              # 最多推送只数
 
 # 14:30 选股的 RPS（相对价格强度）排序：默认开启，按过去 N 日涨幅的横截面百分位排名取前几只
+# 回测结论（2025-09~2026-12，4368只，次日买入持有5日）：
+#   30日周期在强市(+0.23%)/弱市(+0.14%)都稳定为正，是短线最稳的回看窗口；
+#   20日反而最差(强市+0.05%/弱市-0.11%)，50日偏中线、短线失效；10日强市强但弱市转负。
+#   故默认由 50 改为 30（短线口径）。想恢复中线用 RPS_PERIOD=50。
 RPS_ENABLED = os.getenv("RPS_ENABLED", "1").strip() != "0"
-RPS_PERIOD = _env_num("RPS_PERIOD", 50, cast=int)      # RPS 回看交易日数（默认50日≈2.5个月）
+RPS_PERIOD = _env_num("RPS_PERIOD", 30, cast=int)      # RPS 回看交易日数（默认30日≈1.5个月，短线实测最优）
 RPS_TOP_N = _env_num("RPS_TOP_N", 5, cast=int)         # 按 RPS 取前 N 只（默认5）
 RPS_MIN = _env_num("RPS_MIN", 0.0)                     # RPS 最低门槛（0=不设，仅排序取前N）
 

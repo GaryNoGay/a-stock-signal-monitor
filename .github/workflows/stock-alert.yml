@@ -124,7 +124,7 @@ jobs:
           PICKER_ENABLED: ${{ secrets.PICKER_ENABLED }}
           PICKER_TIME: ${{ secrets.PICKER_TIME }}
           PICKER_FORCE: ${{ github.event.inputs.picker_force == 'true' && '1' || '' }}
-          # 选填：14:30选股按 RPS 取前N（默认开启，过去50日涨幅横截面百分位）
+          # 选填：14:30选股按 RPS 取前N（默认开启，过去30日涨幅横截面百分位，短线实测最优）
           RPS_ENABLED: ${{ secrets.RPS_ENABLED }}
           RPS_PERIOD: ${{ secrets.RPS_PERIOD }}
           RPS_TOP_N: ${{ secrets.RPS_TOP_N }}
