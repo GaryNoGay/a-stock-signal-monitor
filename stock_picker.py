@@ -133,36 +133,54 @@ def ref(xs, n):
 # 数据获取
 # ---------------------------------------------------------------------------
 
-def _fetch_universe_page(pn):
-    """拉一页全市场列表（并发用）"""
+def _fetch_universe_page(pn, retries=4):
+    """拉一页全市场列表（并发用）。带指数退避重试，防东财临时断连/限流。"""
     url = ("https://push2.eastmoney.com/api/qt/clist/get"
            f"?pn={pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f12"
            "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
            "&fields=f12,f14,f21")
-    d = json.loads(http_get(url, "https://quote.eastmoney.com/"))
-    return (d.get("data") or {}).get("diff") or []
+    for i in range(retries):
+        try:
+            d = json.loads(http_get(url, "https://quote.eastmoney.com/", timeout=15))
+            return (d.get("data") or {}).get("diff") or []
+        except Exception:
+            if i < retries - 1:
+                time.sleep(0.6 * (2 ** i) + random.random() * 0.3)
+    return []
 
 
 def fetch_universe():
     """全市场 A 股列表 + 流通市值，返回 (全部标的, 各步骤计数)。
     57 页用线程池并发拉取（云端顺序拉要 104 秒，并发约 6 秒）。
     """
-    rows = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
-        futures = {ex.submit(_fetch_universe_page, pn): pn for pn in range(1, 61)}
-        for fut in concurrent.futures.as_completed(futures):
-            try:
-                diff = fut.result()
-            except Exception:
-                continue
-            for x in diff:
-                code = str(x.get("f12") or "")
-                name = str(x.get("f14") or "")
-                mv = x.get("f21")
-                mv = float(mv) if isinstance(mv, (int, float)) else None
-                market = "sh" if code.startswith("6") else "sz"
-                rows.append({"code": market + code, "plain": code,
-                             "name": name, "float_mv": mv})
+    def fetch_once():
+        out = []
+        # clist 接口对高并发敏感：降到 8 线程 + 每页退避重试，避免整批被断连返回空
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futures = {ex.submit(_fetch_universe_page, pn): pn for pn in range(1, 61)}
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    diff = fut.result()
+                except Exception:
+                    continue
+                for x in diff:
+                    code = str(x.get("f12") or "")
+                    name = str(x.get("f14") or "")
+                    mv = x.get("f21")
+                    mv = float(mv) if isinstance(mv, (int, float)) else None
+                    market = "sh" if code.startswith("6") else "sz"
+                    out.append({"code": market + code, "plain": code,
+                                "name": name, "float_mv": mv})
+        return out
+
+    rows = fetch_once()
+    # 整体兜底：正常应有 5000+ 只，若明显偏少说明整批被限流，冷却后再抓一轮
+    if len(rows) < 2000:
+        log(f"全市场首轮只抓到 {len(rows)} 只，疑似限流，冷却 5 秒重试…")
+        time.sleep(5)
+        rows2 = fetch_once()
+        if len(rows2) > len(rows):
+            rows = rows2
     # 并发后按代码排序，保证结果稳定
     rows.sort(key=lambda r: r["code"])
     total = len(rows)
