@@ -90,10 +90,14 @@ RPS_RISE_LOOKBACK = _env_num("RPS_RISE_LOOKBACK", 5, cast=int)  # 对比几个�
 RPS_RISE_MIN = _env_num("RPS_RISE_MIN", 20.0)          # RPS 至少上升多少位，默认20
 RPS_RISE_TOP_N = _env_num("RPS_RISE_TOP_N", 5, cast=int)       # 取跃升最快前 N 只
 
-# 14:30 选股第三组：全市场 RPS 前 N 名（相对强度最强的领涨股）
-# 复用同一批日 K 的涨幅数据，不额外发请求；默认取前 10 名
+# 14:30 选股第三组：RPS 强势但不过热的「次强区间」（原前10名 2026-12-01 改造）
+# 回测：最顶尖的票（RPS≥95）反而跑不过次强那批，故只选 RPS 落在 [MIN, MAX) 的股票。
+# 默认区间 79~94：低于79不够强，≥95视为过热剔除。区间内按 RPS 降序取前 N 只。
+# 复用同一批日 K 涨幅数据，不额外发请求。
 RPS_LEADER_ENABLED = os.getenv("RPS_LEADER_ENABLED", "1").strip() != "0"
-RPS_LEADER_N = _env_num("RPS_LEADER_N", 10, cast=int)          # 默认前 10 名
+RPS_LEADER_N = _env_num("RPS_LEADER_N", 10, cast=int)          # 区间内最多取几只，默认10
+RPS_BAND_MIN = _env_num("RPS_BAND_MIN", 79, cast=int)          # 区间下限（含）
+RPS_BAND_MAX = _env_num("RPS_BAND_MAX", 95, cast=int)          # 区间上限（不含），≥95 算过热
 
 # 连续三年亏损使用的年报报告期
 REPORT_DATES = ("2025-12-31", "2024-12-31", "2023-12-31")
@@ -501,8 +505,9 @@ def pick(limit=None):
             f"{before} 只上升≥{RPS_RISE_MIN:g}位 → 取前 {len(rise_hits)} 只")
     stats["rise_hits"] = rise_hits
 
-    # RPS 前N名：同一池子、同一批涨幅，按当前区间涨幅百分位降序取前 N。
-    # 与上面两组独立：这里排的是「全市场最强的票」，不要求突破/回踩命中。
+    # RPS 强势区间（原前N名改造）：同一池子、同一批涨幅，算每只票的区间涨幅百分位，
+    # 只留 RPS 落在 [RPS_BAND_MIN, RPS_BAND_MAX) 的「次强」票（剔除 ≥95 的过热票），
+    # 区间内按 RPS 降序取前 N。不要求突破/回踩命中，不增加网络请求。
     leader_hits = []
     if RPS_LEADER_ENABLED and len(leader_rows) >= 100:
         import bisect
@@ -512,12 +517,15 @@ def pick(limit=None):
             r["rps"] = max(1, min(99, round(bisect.bisect_right(chg_sorted, r["chg"]) / m * 100)))
             r["rank"] = m - bisect.bisect_right(chg_sorted, r["chg"]) + 1
             r["pool"] = m
-        leader_hits = [r for r in leader_rows if r.get("price")]
-        leader_hits.sort(key=lambda r: (r["rps"], r["chg"]), reverse=True)
-        leader_hits = leader_hits[:RPS_LEADER_N]
-        stats.update(rps_leader_pool=m, rps_leader_after=len(leader_hits))
-        log(f"RPS 前{RPS_LEADER_N}名（{m} 只票过去 {RPS_PERIOD} 日涨幅百分位）："
-            f"取前 {len(leader_hits)} 只")
+        in_band = [r for r in leader_rows
+                   if r.get("price") and RPS_BAND_MIN <= r["rps"] < RPS_BAND_MAX]
+        in_band.sort(key=lambda r: (r["rps"], r["chg"]), reverse=True)
+        leader_hits = in_band[:RPS_LEADER_N]
+        stats.update(rps_leader_pool=m, rps_leader_after=len(leader_hits),
+                     rps_band_min=RPS_BAND_MIN, rps_band_max=RPS_BAND_MAX,
+                     rps_band_candidates=len(in_band))
+        log(f"RPS 强势区间 [{RPS_BAND_MIN},{RPS_BAND_MAX})（{m} 只票过去 {RPS_PERIOD} 日涨幅百分位）："
+            f"区间内 {len(in_band)} 只 → 取前 {len(leader_hits)} 只")
     stats["rps_leader_hits"] = leader_hits
     return hits, stats
 

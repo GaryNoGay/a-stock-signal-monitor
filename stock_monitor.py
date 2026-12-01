@@ -1048,7 +1048,7 @@ def run_picker(now, state):
         return [], ""
     log(f"选股完成：{stats.get('after_loss', '?')} 只扫描，突破/回踩命中 {len(hits)} 只，"
         f"RPS 跃升 {len(stats.get('rise_hits') or [])} 只，"
-        f"RPS 前{stock_picker.RPS_LEADER_N}名 {len(stats.get('rps_leader_hits') or [])} 只")
+        f"RPS强势区间 {len(stats.get('rps_leader_hits') or [])} 只")
 
     # 连续入选追踪 + 自动加入监控（异常不影响选股展示）
     lines = []
@@ -1061,7 +1061,7 @@ def run_picker(now, state):
     rise_hits = stats.get("rise_hits") or []
     leader_hits = stats.get("rps_leader_hits") or []
     if not hits and not rise_hits and not leader_hits:
-        lines.append("- **全市场选股**：今日无标的命中突破/回踩、RPS 跃升或 RPS 前排条件")
+        lines.append("- **全市场选股**：今日无标的命中突破/回踩、RPS 跃升或 RPS 强势区间条件")
         return lines, "东财日K线"
 
     for h in hits:
@@ -1084,16 +1084,18 @@ def run_picker(now, state):
                 f"RPS {h['rps_prev']} → **{h['rps_now']}**（↑{h['rise']}位）"
             )
 
-    # 第三组：全市场 RPS 前10名（相对强度最强的领涨股，与上面两组独立）
+    # 第三组：RPS 强势但不过热的次强区间（原前10名改造，与上面两组独立）
     if leader_hits:
+        lo, hi = stock_picker.RPS_BAND_MIN, stock_picker.RPS_BAND_MAX
         lines.append(
-            f"- **选股·RPS前{len(leader_hits)}名**"
-            f"（全市场过去 {stock_picker.RPS_PERIOD} 日相对强度最强；"
+            f"- **选股·RPS强势区间 {lo}~{hi-1}（{len(leader_hits)}只）**"
+            f"（全市场过去 {stock_picker.RPS_PERIOD} 日相对强度排名 {lo}~{hi-1} 的次强票；"
+            f"RPS≥{hi} 算过热已剔除；"
             "已剔除ST/科创/北证/连续三年亏损，市值50-2000亿）："
         )
         for i, h in enumerate(leader_hits, 1):
             lines.append(
-                f"  - 第{h.get('rank', i)}名 {h['name']}（{h['code'].upper()}）"
+                f"  - {i}. {h['name']}（{h['code'].upper()}）"
                 f"现价 **{h['price']:.2f}**，RPS **{h['rps']}**，"
                 f"{stock_picker.RPS_PERIOD}日涨幅 **{h['chg']:+.1f}%**"
             )
