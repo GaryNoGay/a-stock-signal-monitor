@@ -861,7 +861,17 @@ def fetch_sector_ranks():
     board_type = 3 if SECTOR_TYPE == "concept" else 2
     url = SECTOR_URL.format(pool=max(SECTOR_POOL, SECTOR_TOP_N, 10),
                             board_type=board_type)
-    raw = _http_get(url, timeout=12)
+    # 东财 push2 偶发 502 / SSL 握手超时，指数退避重试 3 次提升稳定性
+    raw = None
+    for i in range(3):
+        try:
+            raw = _http_get(url, timeout=12)
+            break
+        except Exception:
+            if i < 2:
+                time.sleep(0.8 * (2 ** i))
+    if raw is None:
+        raise RuntimeError("板块榜单抓取重试 3 次仍失败")
     data = json.loads(raw.decode("utf-8", "ignore"))
     diff = ((data.get("data") or {}).get("diff")) or []
     out = []
@@ -888,7 +898,16 @@ def fetch_sector_leaders(code, n=None):
     n = n or SECTOR_LEADER_N
     try:
         url = SECTOR_LEADERS_URL.format(code=code, n=n)
-        raw = _http_get(url, timeout=10)
+        raw = None
+        for i in range(3):
+            try:
+                raw = _http_get(url, timeout=10)
+                break
+            except Exception:
+                if i < 2:
+                    time.sleep(0.6 * (2 ** i))
+        if raw is None:
+            return []
         diff = ((json.loads(raw.decode("utf-8", "ignore")).get("data") or {}).get("diff")) or []
         out = []
         for x in diff:
