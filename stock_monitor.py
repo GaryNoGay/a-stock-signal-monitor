@@ -106,8 +106,9 @@ WEBHOOK = env("DINGTALK_WEBHOOK")
 SECRET = env("DINGTALK_SECRET")
 KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 
-# 默认监控规则（兜底用）：6 只股票，价格阈值留空=只盯分时买卖信号。
-# 宙邦转债已于 2026-11-27 从监控中移除；南大光电于 2026-11-30 加入。
+# 默认监控规则（兜底用）：10 只股票，价格阈值留空=只盯分时买卖信号。
+# 宙邦转债已于 2026-11-27 从监控中移除；南大光电于 2026-11-30 加入；
+# 博迁新材/长电科技/有研新材/中国稀土于 2026-12-01 加入。
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
 DEFAULT_RULES = "\n".join([
     "sz002436,兴森科技,,",
@@ -116,6 +117,10 @@ DEFAULT_RULES = "\n".join([
     "sh600183,生益科技,,",
     "sz301511,德福科技,,",
     "sz300346,南大光电,,",
+    "sh605376,博迁新材,,",
+    "sh600584,长电科技,,",
+    "sh600206,有研新材,,",
+    "sz000831,中国稀土,,",
 ])
 RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
 STATE_FILE = env("STATE_FILE", "state.json")
