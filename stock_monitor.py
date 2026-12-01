@@ -1046,7 +1046,8 @@ def run_picker(now, state):
     except Exception as e:
         log(f"全市场选股异常（不影响价格/分时监控）：{type(e).__name__}: {e}")
         return [], ""
-    log(f"选股完成：{stats.get('after_loss', '?')} 只扫描，命中 {len(hits)} 只")
+    log(f"选股完成：{stats.get('after_loss', '?')} 只扫描，突破/回踩命中 {len(hits)} 只，"
+        f"RPS 跃升 {len(stats.get('rise_hits') or [])} 只")
 
     # 连续入选追踪 + 自动加入监控（异常不影响选股展示）
     lines = []
@@ -1056,8 +1057,9 @@ def run_picker(now, state):
     except Exception as e:
         log(f"选股连续追踪异常（不影响选股展示）：{type(e).__name__}: {e}")
 
-    if not hits:
-        lines.append("- **全市场选股**：今日无标的命中突破/回踩条件")
+    rise_hits = stats.get("rise_hits") or []
+    if not hits and not rise_hits:
+        lines.append("- **全市场选股**：今日无标的命中突破/回踩或 RPS 跃升条件")
         return lines, "东财日K线"
 
     for h in hits:
@@ -1069,6 +1071,16 @@ def run_picker(now, state):
             f"- **选股·{h['signal']}** {h['name']}（{h['code'].upper()}）"
             f"现价 **{h['price']:.2f}**，突破位 {h['level']:.2f}，{detail}{rps_s}"
         )
+
+    # 第二组：RPS 排名跃升最快（与突破/回踩相互独立，可同时命中）
+    if rise_hits:
+        lookback = stock_picker.RPS_RISE_LOOKBACK
+        lines.append(f"- **选股·RPS跃升**（近{lookback}个交易日相对强度排名上升最快）：")
+        for h in rise_hits:
+            lines.append(
+                f"  - {h['name']}（{h['code'].upper()}）现价 **{h['price']:.2f}**，"
+                f"RPS {h['rps_prev']} → **{h['rps_now']}**（↑{h['rise']}位）"
+            )
     return lines, "东财日K线"
 
 

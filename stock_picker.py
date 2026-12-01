@@ -79,6 +79,13 @@ RPS_PERIOD = _env_num("RPS_PERIOD", 50, cast=int)      # RPS 回看交易日数�
 RPS_TOP_N = _env_num("RPS_TOP_N", 5, cast=int)         # 按 RPS 取前 N 只（默认5）
 RPS_MIN = _env_num("RPS_MIN", 0.0)                     # RPS 最低门槛（0=不设，仅排序取前N）
 
+# 14:30 选股第二组：RPS 排名上升最快（当前 RPS − N 个交易日前的 RPS）
+# 与上面的 RPS 排序复用同一批日 K，不额外请求；按排名跃升幅度取前几只
+RPS_RISE_ENABLED = os.getenv("RPS_RISE_ENABLED", "1").strip() != "0"
+RPS_RISE_LOOKBACK = _env_num("RPS_RISE_LOOKBACK", 5, cast=int)  # 对比几个交易日前，默认5
+RPS_RISE_MIN = _env_num("RPS_RISE_MIN", 20.0)          # RPS 至少上升多少位，默认20
+RPS_RISE_TOP_N = _env_num("RPS_RISE_TOP_N", 5, cast=int)       # 取跃升最快前 N 只
+
 # 连续三年亏损使用的年报报告期
 REPORT_DATES = ("2025-12-31", "2024-12-31", "2023-12-31")
 
@@ -343,32 +350,38 @@ def evaluate(bars):
     return None
 
 
-def change_over(bars, period):
-    """过去 period 根 K 线的涨幅（%），用于 RPS 横截面排名。数据不足返回 None。"""
-    if len(bars) <= period:
+def change_over(bars, period, offset=0):
+    """截至倒数第 (offset+1) 根、往前 period 根的涨幅（%）。
+    offset=0 即当前最新一段涨幅（RPS 当前值）；offset>0 用于算「N 个交易日前」的 RPS。
+    数据不足返回 None。
+    """
+    if len(bars) <= period + offset:
         return None
-    base = bars[-1 - period]["c"]
-    last = bars[-1]["c"]
+    base = bars[-1 - offset - period]["c"]
+    last = bars[-1 - offset]["c"]
     if not base or base <= 0:
         return None
     return (last / base - 1) * 100
 
 
 def _worker(stock):
-    """单只扫描；返回 (命中dict或None, 区间涨幅或None)。
-    涨幅对每只票都算（供 RPS 排名用），异常吞掉不影响全市场。"""
+    """单只扫描；返回 (命中dict或None, 当前涨幅, N日前涨幅, 最新价)。
+    两种涨幅对每只票都算（供 RPS 排名 / RPS 跃升用），异常吞掉不影响全市场。"""
     try:
         bars = fetch_daily(stock["code"])
-        chg = change_over(bars, RPS_PERIOD) if RPS_ENABLED else None
+        need_chg = RPS_ENABLED or RPS_RISE_ENABLED
+        chg = change_over(bars, RPS_PERIOD) if need_chg else None
+        prev = change_over(bars, RPS_PERIOD, RPS_RISE_LOOKBACK) if RPS_RISE_ENABLED else None
+        price = bars[-1]["c"] if bars else None
         hit = evaluate(bars)
         if hit:
             hit = dict(stock, **hit)   # 并入 code/name/price 等基础信息
             hit["_chg"] = chg
-            return hit, chg
-        return None, chg
+            return hit, chg, prev, price
+        return None, chg, prev, price
     except Exception as e:
         log(f"扫描 {stock['code']} 异常：{type(e).__name__}: {e}")
-    return None, None
+    return None, None, None, None
 
 
 def pick(limit=None):
@@ -396,19 +409,26 @@ def pick(limit=None):
         universe = universe[:limit]
 
     hits = []
-    all_changes = []    # 全池每只票的区间涨幅，供 RPS 横截面排名
+    all_changes = []    # 全池每只票的当前区间涨幅，供 RPS 横截面排名
+    all_prev = []       # 全池每只票的 N 日前区间涨幅，供历史 RPS 横截面排名
+    rise_rows = []      # 每只票 (code, name, price, 当前涨幅, N日前涨幅)，供 RPS 跃升排名
     no_bar = 0          # 真正取不到 K 线的（数据源问题）
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
-        futures = [ex.submit(_worker, s) for s in universe]
+        futures = {ex.submit(_worker, s): s for s in universe}
         for fut in concurrent.futures.as_completed(futures):
+            stock = futures[fut]
             try:
-                hit, chg = fut.result()
+                hit, chg, prev, price = fut.result()
             except Exception as e:
-                hit, chg = None, None
+                hit, chg, prev, price = None, None, None, None
                 no_bar += 1
                 log(f"任务异常：{type(e).__name__}: {e}")
             if RPS_ENABLED and chg is not None:
                 all_changes.append(chg)
+            if RPS_RISE_ENABLED and chg is not None and prev is not None:
+                all_prev.append(prev)
+                rise_rows.append({"code": stock["code"], "name": stock["name"],
+                                  "price": price, "chg": chg, "prev": prev})
             if hit:
                 hits.append(hit)
     stats["no_bar"] = no_bar
@@ -442,6 +462,31 @@ def pick(limit=None):
         for h in hits:
             h.pop("_chg", None)
             h["rps"] = None
+
+    # RPS 跃升：在同一批股票上，分别算「当前 RPS」和「N 个交易日前的 RPS」，
+    # 差值 = 相对强度排名的上升位数。取上升最快的前 N 只。
+    # 两次排名都用 rise_rows 这个同一池子，保证可比；不增加任何网络请求。
+    rise_hits = []
+    if RPS_RISE_ENABLED and len(rise_rows) >= 100:
+        import bisect
+        cur_sorted = sorted(r["chg"] for r in rise_rows)
+        prev_sorted = sorted(r["prev"] for r in rise_rows)
+        m = len(rise_rows)
+        for r in rise_rows:
+            rps_now = max(1, min(99, round(bisect.bisect_right(cur_sorted, r["chg"]) / m * 100)))
+            rps_prev = max(1, min(99, round(bisect.bisect_right(prev_sorted, r["prev"]) / m * 100)))
+            r["rise"] = rps_now - rps_prev
+            r["rps_now"] = rps_now
+            r["rps_prev"] = rps_prev
+        cands = [r for r in rise_rows if r["rise"] >= RPS_RISE_MIN and r.get("price")]
+        cands.sort(key=lambda r: r["rise"], reverse=True)
+        before = len(cands)
+        rise_hits = cands[:RPS_RISE_TOP_N]
+        stats.update(rise_pool=m, rise_before=before, rise_after=len(rise_hits),
+                     rise_lookback=RPS_RISE_LOOKBACK)
+        log(f"RPS 跃升（对比 {RPS_RISE_LOOKBACK} 个交易日前，{m} 只票 × 两次百分位）："
+            f"{before} 只上升≥{RPS_RISE_MIN:g}位 → 取前 {len(rise_hits)} 只")
+    stats["rise_hits"] = rise_hits
     return hits, stats
 
 
