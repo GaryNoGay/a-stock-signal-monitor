@@ -137,12 +137,12 @@ jobs:
           RPS_PERIOD: ${{ secrets.RPS_PERIOD }}
           RPS_TOP_N: ${{ secrets.RPS_TOP_N }}
           RPS_MIN: ${{ secrets.RPS_MIN }}
-          # 选填：14:30选股第二组——RPS排名跃升最快（当前RPS − N日前RPS，默认开启）
+          # 选填：14:30选股第二组——RPS排名跃升最快（当前RPS − N日前RPS，默认关闭；设1开启）
           RPS_RISE_ENABLED: ${{ secrets.RPS_RISE_ENABLED }}
           RPS_RISE_LOOKBACK: ${{ secrets.RPS_RISE_LOOKBACK }}
           RPS_RISE_MIN: ${{ secrets.RPS_RISE_MIN }}
           RPS_RISE_TOP_N: ${{ secrets.RPS_RISE_TOP_N }}
-          # 选填：14:30选股第三组——RPS强势区间（默认79~94的次强票，≥95过热剔除，区间内取前10）
+          # 选填：14:30选股第三组——RPS强势区间（默认关闭；设1开启，79~94次强票，≥95过热剔除）
           RPS_LEADER_ENABLED: ${{ secrets.RPS_LEADER_ENABLED }}
           RPS_LEADER_N: ${{ secrets.RPS_LEADER_N }}
           RPS_BAND_MIN: ${{ secrets.RPS_BAND_MIN }}

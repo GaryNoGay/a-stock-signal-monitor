@@ -85,7 +85,7 @@ RPS_MIN = _env_num("RPS_MIN", 0.0)                     # RPS 最低门槛（0=�
 
 # 14:30 选股第二组：RPS 排名上升最快（当前 RPS − N 个交易日前的 RPS）
 # 与上面的 RPS 排序复用同一批日 K，不额外请求；按排名跃升幅度取前几只
-RPS_RISE_ENABLED = os.getenv("RPS_RISE_ENABLED", "1").strip() != "0"
+RPS_RISE_ENABLED = os.getenv("RPS_RISE_ENABLED", "0").strip() == "1"   # 默认关闭（2026-12-02，用户要求暂关）
 RPS_RISE_LOOKBACK = _env_num("RPS_RISE_LOOKBACK", 5, cast=int)  # 对比几个交易日前，默认5
 RPS_RISE_MIN = _env_num("RPS_RISE_MIN", 20.0)          # RPS 至少上升多少位，默认20
 RPS_RISE_TOP_N = _env_num("RPS_RISE_TOP_N", 5, cast=int)       # 取跃升最快前 N 只
@@ -94,7 +94,7 @@ RPS_RISE_TOP_N = _env_num("RPS_RISE_TOP_N", 5, cast=int)       # 取跃升最快
 # 回测：最顶尖的票（RPS≥95）反而跑不过次强那批，故只选 RPS 落在 [MIN, MAX) 的股票。
 # 默认区间 79~94：低于79不够强，≥95视为过热剔除。区间内按 RPS 降序取前 N 只。
 # 复用同一批日 K 涨幅数据，不额外发请求。
-RPS_LEADER_ENABLED = os.getenv("RPS_LEADER_ENABLED", "1").strip() != "0"
+RPS_LEADER_ENABLED = os.getenv("RPS_LEADER_ENABLED", "0").strip() == "1"   # 默认关闭（2026-12-02，用户要求暂关）
 RPS_LEADER_N = _env_num("RPS_LEADER_N", 5, cast=int)           # 区间内最多取几只，默认5（与另外两组一致）
 RPS_BAND_MIN = _env_num("RPS_BAND_MIN", 79, cast=int)          # 区间下限（含）
 RPS_BAND_MAX = _env_num("RPS_BAND_MAX", 95, cast=int)          # 区间上限（不含），≥95 算过热

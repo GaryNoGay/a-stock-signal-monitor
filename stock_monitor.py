@@ -1142,7 +1142,9 @@ def run_picker(now, state):
     rise_hits = stats.get("rise_hits") or []
     leader_hits = stats.get("rps_leader_hits") or []
     if not hits and not rise_hits and not leader_hits:
-        lines.append("- **全市场选股**：今日无标的命中突破/回踩、RPS 跃升或 RPS 强势区间条件")
+        lines.append("- **全市场选股**：今日无标的命中突破/回踩条件"
+                     + ("（RPS 跃升/强势区间已关闭）"
+                        if not stock_picker.RPS_RISE_ENABLED and not stock_picker.RPS_LEADER_ENABLED else ""))
         return lines, "东财日K线"
 
     for h in hits:
