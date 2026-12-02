@@ -49,7 +49,7 @@
   AUTO_ADD_DAYS      选填  选股连续入选多少日后自动加入监控，默认 3；设 0 关闭
   AUTO_ADD_MAX       选填  自动加入监控的标的上限，默认 5；满了替换最早加入的，
                            手动配置的标的不参与替换；设 0 不限
-  AUTO_ADD_ENABLED   选填  设为 0 关闭自动加入监控，默认开启
+  AUTO_ADD_ENABLED   选填  设为 1 开启自动加入监控，默认关闭（2026-12-02 起）
   HOT_ENABLED        选填  设为 0 关闭同花顺热榜监控，默认开启
   HOT_TOP_N          选填  热榜前 N 名算「新面孔」，默认 10
   HOT_TYPE           选填  热榜类型 hour(小时榜)/day(日榜)，默认 hour
@@ -150,9 +150,9 @@ def _env_int(name, default):
         return default
 
 
-# 压力支撑位的自适应窗口：从 LEVEL_LOOKBACK 起逐级缩短，最低 10 个交易日。
-# 判据：算出的阈值离现价偏差超过 LEVEL_DEVIATION_MAX%(即平时够不着、提醒没意义)
-# 就缩短窗口重算；到 10 日即使仍超标也用 10 日。
+# 压力支撑位（角色互换算法）：扫描 max(LEVEL_LOOKBACK*3, 60) 日的摆动高低点，
+# 按现价判定角色——高点被突破转为支撑、低点被跌破转为压力，再取离现价最近的一档。
+# LEVEL_DEVIATION_MAX 兼作创新高/新低时的上下外推幅度（现价 ± 该百分比）。
 LEVEL_LOOKBACK = _env_int("LEVEL_LOOKBACK", 20)
 LEVEL_MIN_LOOKBACK = 10
 LEVEL_DEVIATION_MAX = _env_int("LEVEL_DEVIATION_MAX", 10)
@@ -164,7 +164,7 @@ def _level_windows():
     return sorted((w for w in candidates if w >= LEVEL_MIN_LOOKBACK), reverse=True)
 
 # 选股连续入选自动加入监控
-AUTO_ADD_ENABLED = env("AUTO_ADD_ENABLED", "1") != "0"
+AUTO_ADD_ENABLED = env("AUTO_ADD_ENABLED", "0") == "1"   # 默认关闭（2026-12-02 起，按需设 1 开启）
 AUTO_ADD_DAYS = _env_int("AUTO_ADD_DAYS", 3)
 AUTO_ADD_MAX = _env_int("AUTO_ADD_MAX", 5)   # 自动加入的标的上限，0=不限；满了替换最早加入的（手动配置的不动）
 
@@ -565,41 +565,39 @@ def check_tdx_signals(rules, state, now):
 
 # SECTION: 全市场选股（日线突破+回踩）
 def calc_support_resistance(rules, prices, now):
-    """自适应计算每只标的的压力位/支撑位。
+    """角色互换版压力位/支撑位（摆动点法）。
 
-    对每个方向独立逐级缩短窗口（20→15→10）：只要该方向的阈值离现价偏差
-    超过 LEVEL_DEVIATION_MAX%（够不着、没提醒意义）就换更短窗口重算；
-    到 10 日即使仍超标也停止（最低 10 日）。压力和支撑可能用不同窗口。
+    先在较长历史里找局部摆动高点/低点（价格曾在此受阻/获支撑的价位），
+    再按现价所在位置判定角色：
+      - 前高被现价突破 → 该价位转为支撑；现价上方最近的前高仍是压力
+      - 前低被现价跌破 → 该价位转为压力；现价下方最近的前低仍是支撑
+    即：突破压力位后它变支撑、压力上移到更高一档；跌破支撑位后它变压力、
+    支撑下移到更低一档。最终取离现价最近的一档作为当日上下限。
 
-    prices 用于算偏差，必须传入；取不到现价的标的退化为固定 LEVEL_LOOKBACK。
-    返回 {code: {"name","high","low","high_days","low_days"}}。
+    prices 用于判角色；取不到现价时退化为区间最高/最低价。
+    返回 {code: {"name","high","low","high_days","low_days",
+                 "high_role","low_role"}}。
     """
     today = now.strftime("%Y-%m-%d")
-    windows = _level_windows()
+    scan_days = max(LEVEL_LOOKBACK * 3, 60)   # 扫描窗口：需覆盖足够历史找被突破的旧水平
     levels = {}
     if not rules:
         return levels
 
-    def adaptive(window_bars, price, side):
-        """按窗口从长到短挑第一个偏差达标的值；返回 (值, 实际天数, 偏差%)"""
-        fallback = None
-        for n in windows:
-            w = window_bars[-n:] if len(window_bars) >= n else window_bars
-            if not w:
-                continue
-            value = max(b["h"] for b in w) if side == "high" else min(b["l"] for b in w)
-            dev = ((value / price - 1) * 100 if side == "high"
-                   else (1 - value / price) * 100) if price and price > 0 else 0.0
-            # 每轮都更新兜底：若所有窗口都超标，最终返回最短那个（最低10日）
-            fallback = (value, len(w), dev)
-            if dev <= LEVEL_DEVIATION_MAX:
-                return value, len(w), dev          # 偏差可接受，采用
-        return fallback if fallback else (None, 0, 0.0)
+    def swing_points(base, k=2):
+        """局部摆动高点/低点，返回 [(价格, 下标)]；k=左右各比较 k 根"""
+        highs, lows = [], []
+        for i in range(k, len(base) - k):
+            if base[i]["h"] >= max(base[j]["h"] for j in range(i - k, i + k + 1)):
+                highs.append((base[i]["h"], i))
+            if base[i]["l"] <= min(base[j]["l"] for j in range(i - k, i + k + 1)):
+                lows.append((base[i]["l"], i))
+        return highs, lows
 
     for r in rules:
         code = r["code"]
         try:
-            bars = stock_picker.fetch_daily(code, count=LEVEL_LOOKBACK + 5)
+            bars = stock_picker.fetch_daily(code, count=scan_days + 10)
             # 排除今天未收盘那根（盘中最高最低会随行情变化，不稳定）
             closed = [b for b in bars if b.get("date", "") < today]
             base = closed if closed else bars
@@ -607,14 +605,42 @@ def calc_support_resistance(rules, prices, now):
                 log(f"  {code} 无日K数据，跳过压力支撑计算")
                 continue
             price = prices.get(code) if prices else None
-            high, hd, hdev = adaptive(base, price, "high")
-            low, ld, ldev = adaptive(base, price, "low")
-            if high is None or low is None:
-                continue
+            highs, lows = swing_points(base)
+            # 保底：摆动点为空时把区间极值当作候选，保证一定有阈值
+            if not highs:
+                highs = [(max(b["h"] for b in base), len(base) - 1)]
+            if not lows:
+                lows = [(min(b["l"] for b in base), len(base) - 1)]
+
+            if price and price > 0:
+                # 角色互换：前高被突破→支撑；前低被跌破→压力
+                up = [(v, i, "前高") for v, i in highs if v > price]              # 上方前高=压力
+                up += [(v, i, "跌破支撑转压力") for v, i in lows if v >= price]   # 被跌破的前低=压力
+                dn = [(v, i, "突破压力转支撑") for v, i in highs if v <= price]   # 被突破的前高=支撑
+                dn += [(v, i, "前低") for v, i in lows if v < price]              # 下方前低=支撑
+
+                if up:
+                    high, hi, hrole = min(up, key=lambda x: x[0])   # 离现价最近的上方压力
+                else:   # 创历史新高：上方已无旧水平，按波动幅度外推一档
+                    high, hi, hrole = price * (1 + LEVEL_DEVIATION_MAX / 100.0), len(base) - 1, "创新高外推"
+                if dn:
+                    low, li, lrole = max(dn, key=lambda x: x[0])    # 离现价最近的下方支撑
+                else:   # 创历史新低
+                    low, li, lrole = price * (1 - LEVEL_DEVIATION_MAX / 100.0), len(base) - 1, "创新低外推"
+            else:
+                # 取不到现价：退化为区间最高/最低价
+                hh = max(highs, key=lambda x: x[0])
+                ll = min(lows, key=lambda x: x[0])
+                high, hi, hrole = hh[0], hh[1], "前高"
+                low, li, lrole = ll[0], ll[1], "前低"
+
+            hd = len(base) - 1 - hi
+            ld = len(base) - 1 - li
             levels[code] = {"name": r["name"], "high": round(high, 3),
-                            "low": round(low, 3), "high_days": hd, "low_days": ld}
-            log(f"  {r['name']}({code}) 压力 {high:.2f}({hd}日/偏{hdev:+.1f}%) "
-                f"支撑 {low:.2f}({ld}日/偏{ldev:+.1f}%)")
+                            "low": round(low, 3), "high_days": hd, "low_days": ld,
+                            "high_role": hrole, "low_role": lrole}
+            log(f"  {r['name']}({code}) 压力 {high:.2f}({hd}日前/{hrole}) "
+                f"支撑 {low:.2f}({ld}日前/{lrole})")
         except Exception as e:
             log(f"  {code} 压力支撑计算异常（跳过）：{type(e).__name__}: {e}")
     return levels
@@ -636,7 +662,7 @@ def run_levels(rules, state, now, prices):
             return [], ""
 
     log(f"计算 {len(rules)} 只标的的短期压力位/支撑位"
-        f"（自适应窗口 {'/'.join(map(str, _level_windows()))} 日，偏差>{LEVEL_DEVIATION_MAX}% 缩短）…")
+        f"（摆动点角色互换，扫描 {max(LEVEL_LOOKBACK * 3, 60)} 日）…")
     try:
         levels = calc_support_resistance(rules, prices, now)
     except Exception as e:
@@ -650,11 +676,11 @@ def run_levels(rules, state, now, prices):
     state["dyn_date"] = now.strftime("%Y-%m-%d")
     log(f"已写入 {len(levels)} 只标的的当日压力/支撑阈值")
 
-    lines = ["- **压力支撑位**（自适应窗口，已设为当日上下限）："]
+    lines = ["- **压力支撑位**（突破/跌破自动互换角色，已设为当日上下限）："]
     for code, lv in levels.items():
         lines.append(f"  - {lv['name']}（{code.upper()}）"
-                     f"压力 **{lv['high']:.2f}**（{lv.get('high_days', '?')}日）"
-                     f" / 支撑 **{lv['low']:.2f}**（{lv.get('low_days', '?')}日）")
+                     f"压力 **{lv['high']:.2f}**（{lv.get('high_role', '前高')}，{lv.get('high_days', '?')}日前）"
+                     f" / 支撑 **{lv['low']:.2f}**（{lv.get('low_role', '前低')}，{lv.get('low_days', '?')}日前）")
     return lines, "东财日K线"
 
 
@@ -1165,8 +1191,9 @@ def main():
     rules = load_rules(RULES_RAW)
 
     # 先加载 state，把「连续入选自动加入」的标的并入监控队列（只盯分时信号）
+    # 规则关闭时（AUTO_ADD_ENABLED=0）不并入，彻底暂停；state 数据保留，重开可恢复。
     state = load_state()
-    auto = state.get("auto_watch", {})
+    auto = state.get("auto_watch", {}) if AUTO_ADD_ENABLED else {}
     auto_added_rules = []
     existing_codes = {r["code"] for r in rules}
     for code, info in auto.items():
