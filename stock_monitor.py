@@ -186,9 +186,12 @@ SECTOR_POOL = _env_int("SECTOR_POOL", 100)     # 只比较前 N 名，避免榜�
 SECTOR_JUMP = _env_int("SECTOR_JUMP", 20)      # 排名上升达到多少名算「快速上升」
 SECTOR_LEADER_N = _env_int("SECTOR_LEADER_N", 3)  # 板块跃升时展示涨幅前几只领涨个股及涨幅
 SECTOR_FORCE = env("SECTOR_FORCE") == "1"      # 强制推送一次前三（测试用）
+# 板块轮动检查间隔（分钟）：默认 5 = 每轮检查（cron 每 5 分钟一轮）。
+# 设 10 = 隔轮检查（频率减半），设 15 = 每 15 分钟；同一板块当天仍只提醒一次不会刷屏。
+SECTOR_ALERT_MINUTES = _env_int("SECTOR_ALERT_MINUTES", 5)
 
-# 辅助提醒降频：热榜人气 + 板块轮动默认每 10 分钟检查一次（原来每 5 分钟一轮）。
-# cron 仍每 5 分钟触发，只是这两类提醒隔轮运行；价格阈值与分时买卖信号不受影响。
+# 热榜人气降频：默认每 10 分钟检查一次（原来每 5 分钟一轮）。
+# cron 仍每 5 分钟触发，热榜隔轮运行；价格阈值、分时信号、板块轮动不受影响。
 # 设 5 = 恢复每轮检查，设 0 = 每轮检查，设 15 = 每 15 分钟。
 AUX_ALERT_MINUTES = _env_int("AUX_ALERT_MINUTES", 10)
 
@@ -1275,34 +1278,38 @@ def main():
     except Exception as e:
         log(f"竞价选股异常（不影响其它信号）：{type(e).__name__}: {e}")
 
-    # 热榜人气 + 板块轮动属「辅助提醒」，按 AUX_ALERT_MINUTES 降频（默认10分钟）。
-    # 手动强制运行（FORCE_RUN / SECTOR_FORCE）时照常执行，方便测试验证。
-    aux_due = (AUX_ALERT_MINUTES <= 5 or FORCE_RUN or SECTOR_FORCE
+    # 热榜人气按 AUX_ALERT_MINUTES 降频（默认10分钟）；板块轮动按 SECTOR_ALERT_MINUTES（默认5=每轮）。
+    # 两者频率互相独立；手动强制运行（FORCE_RUN / SECTOR_FORCE）时照常执行，方便测试验证。
+    hot_due = (AUX_ALERT_MINUTES <= 5 or FORCE_RUN
                or now.minute % AUX_ALERT_MINUTES == 0)
+    sector_due = (SECTOR_ALERT_MINUTES <= 5 or FORCE_RUN or SECTOR_FORCE
+                  or now.minute % SECTOR_ALERT_MINUTES == 0)
 
     # 同花顺热榜新面孔 + 人气排名跃升（降频检查；当天每只票只提醒一次）
     hot_source = ""
     hot_snapshot = None
     hot_rank_snapshot = None
-    if aux_due:
+    if hot_due:
         try:
             hot_lines, hot_source, hot_snapshot, hot_rank_snapshot = run_hot(state, now)
             hits.extend(hot_lines)
         except Exception as e:
             log(f"热榜监控异常（不影响其它信号）：{type(e).__name__}: {e}")
     else:
-        log(f"本轮跳过热榜/板块轮动（每 {AUX_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
+        log(f"本轮跳过热榜人气（每 {AUX_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
 
-    # 板块轮动：涨幅前三 + 排名快速上升（降频检查，同一板块当天只提醒一次）
+    # 板块轮动：涨幅前三 + 排名快速上升（默认每 5 分钟检查，同一板块当天只提醒一次）
     sector_source = ""
     sector_prev = None
     sector_top = None
-    if aux_due:
+    if sector_due:
         try:
             sector_lines, sector_source, sector_prev, sector_top = run_sector(state, now)
             hits.extend(sector_lines)
         except Exception as e:
             log(f"板块轮动异常（不影响其它信号）：{type(e).__name__}: {e}")
+    else:
+        log(f"本轮跳过板块轮动（每 {SECTOR_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
 
     if not hits:
         log("本轮无触发条件")
