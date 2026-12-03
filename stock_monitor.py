@@ -484,12 +484,18 @@ def send_dingtalk(title, markdown_text):
 
 
 # SECTION: tdx signal
+# 信号着色：全部买入信号标红加粗、全部卖出信号标绿加粗，一眼能分清方向。
+# 与 tdx_signal.py 里的 9 类信号名保持一致；钉钉 markdown 支持 <font> + ** 加粗。
+BUY_SIGNAL_NAMES = ("★买", "下单买入", "准备买入", "低吸买点", "超强买点")
+SELL_SIGNAL_NAMES = ("★卖", "下单卖出", "准备卖出", "高抛卖点")
+
+
 def fmt_signal_name(name):
-    """钉钉消息里的信号名样式：买入/超强标红，下单卖出标绿加粗，其余保持代码样式。
-    钉钉 markdown 支持 <font color=...> 标签，颜色用十六进制确保各端一致。"""
-    if name in ("下单买入", "超强买点"):
-        return f'<font color=#FF0000>{name}</font>'
-    if name == "下单卖出":
+    """钉钉消息里的信号名样式：买入全部标红加粗、卖出全部标绿加粗。
+    颜色用十六进制确保各端一致，未知信号保持反引号代码样式。"""
+    if name in BUY_SIGNAL_NAMES:
+        return f'**<font color=#FF0000>{name}</font>**'
+    if name in SELL_SIGNAL_NAMES:
         return f'**<font color=#00FF00>{name}</font>**'
     return f"`{name}`"
 
