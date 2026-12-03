@@ -291,12 +291,17 @@ def _http_get(url, timeout=8, extra_headers=None):
         return resp.read()
 
 
+# 行情快照里的当日涨跌幅：抓价格时顺手记下来，供买卖提示展示，避免额外请求
+SNAPSHOT_CHANGES = {}
+
+
 def price_tencent(codes):
     """腾讯行情（主源）：一次请求批量取多个标的，返回 {code: price}
 
     返回文本形如 v_sz123158="51~宙邦转债~123158~177.100~...";
-    以 ~ 分隔，下标 3 为最新价（社区公认字段位置，非官方文档）
-    可转债与股票字段位置一致，已实测
+    以 ~ 分隔，下标 3 为最新价、4 为昨收、32 为涨跌幅%（社区公认位置，非官方文档）
+    可转债/ETF/股票字段位置一致，已实测。
+    同时把涨跌幅写进 SNAPSHOT_CHANGES 供买卖提示复用。
     """
     url = "https://qt.gtimg.cn/q=" + ",".join(codes)
     raw = _http_get(url).decode("gbk", errors="ignore")
@@ -312,6 +317,12 @@ def price_tencent(codes):
             p = _num(fields[3])
             if p and p > 0:
                 out[code] = p
+                chg = _num(fields[32]) if len(fields) > 32 else None
+                if chg is None and len(fields) > 4:
+                    prev = _num(fields[4])
+                    chg = (p / prev - 1) * 100 if prev and prev > 0 else None
+                if chg is not None:
+                    SNAPSHOT_CHANGES[code] = chg
     return out
 
 
@@ -338,11 +349,15 @@ def price_sina(codes):
             p = _num(fields[3])
             if p and p > 0:
                 out[code] = p
+                prev = _num(fields[2]) if len(fields) > 2 else None
+                if prev and prev > 0:
+                    SNAPSHOT_CHANGES[code] = (p / prev - 1) * 100
     return out
 
 
 def fetch_prices(codes):
-    """依次尝试主源和兜底源，返回 ({code: price}, 源名称)"""
+    """依次尝试主源和兜底源，返回 ({code: price}, 源名称)；涨幅缓存在 SNAPSHOT_CHANGES"""
+    SNAPSHOT_CHANGES.clear()
     for fn, label in ((price_tencent, "腾讯"), (price_sina, "新浪")):
         try:
             got = fn(codes)
@@ -410,7 +425,7 @@ def load_state():
         }
     state.setdefault("date", today)
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
-                "sector_prev", "hot_rank_prev"):
+                "sig_levels", "sector_prev", "hot_rank_prev"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
     for key in ("hot_prev", "sector_top"):
@@ -469,13 +484,18 @@ def send_dingtalk(title, markdown_text):
 
 
 # SECTION: tdx signal
-def check_tdx_signals(rules, state, now):
+def check_tdx_signals(rules, state, now, prices=None, changes=None):
     """回放 1 分钟 K 线，检测通达信分时买卖指标信号。
 
     返回 (hits 文本列表, 待提交的游标 dict, 数据源名)。
     游标不直接写进 state：只有本轮钉钉推送成功（或本轮无待发消息）时，
     main 才会提交它；推送失败则回滚，下一轮重新检查同一批 bar 重试，
     避免「标记已处理却没发出去」造成漏报。
+
+    prices/changes 用于买卖提示里显示现价、当日涨幅（行情快照顺带解析，不多发请求）。
+    提示里的压力/支撑优先取 14:45 算好的当日 dyn_levels；若该时段还没到，
+    就对「本轮有信号的标的」现场算一次并缓存到 state["sig_levels"]（仅展示用，
+    不写回 dyn_levels，避免影响价格阈值判断）。
     """
     if not SIGNAL_ENABLED:
         return [], {}, ""
@@ -486,7 +506,32 @@ def check_tdx_signals(rules, state, now):
     fired = state["fired"]
     cursors = state["sig_cursor"]
     today = now.strftime("%Y%m%d")
+    today_str = now.strftime("%Y-%m-%d")
     cur_hhmm = now.strftime("%H%M")
+    dyn = state.get("dyn_levels", {}) if state.get("dyn_date") == today_str else {}
+
+    def level_for(rule, price):
+        """取该标的当日压力/支撑：正式动态阈值优先，否则现场算并缓存当日。"""
+        code = rule["code"]
+        lv = dyn.get(code)
+        if lv:
+            return lv
+        cur = state.get("sig_levels", {}) if state.get("sig_date") == today_str else {}
+        lv = cur.get(code)
+        if lv:
+            return lv
+        try:
+            got = calc_support_resistance([rule], {code: price}, now)
+            lv = got.get(code)
+            if lv:
+                if state.get("sig_date") != today_str:
+                    state["sig_levels"] = {}
+                    state["sig_date"] = today_str
+                state["sig_levels"][code] = lv
+            return lv
+        except Exception as e:
+            log(f"  {code} 买卖提示压力支撑计算异常（跳过显示）：{type(e).__name__}: {e}")
+            return None
 
     for r in rules:
         code = r["code"]
@@ -554,11 +599,19 @@ def check_tdx_signals(rules, state, now):
             times = sorted({b["hhmm"] for b, _ in group})
             span = times[0] if len(times) == 1 else f"{times[0]}~{times[-1]}"
             last = group[-1][0]
+            price = (prices or {}).get(code) or last["close"]   # 与涨幅同源，口径一致
+            chg = (changes or {}).get(code)
+            chg_txt = f"{chg:+.2f}%" if chg is not None else "--"
+            lv = level_for(r, price)
+            if lv:
+                lv_txt = (f"压力 **{lv['high']:.3f}** / 支撑 **{lv['low']:.3f}**"
+                          f"（{lv.get('high_role', '前高')} / {lv.get('low_role', '前低')}）")
+            else:
+                lv_txt = "压力/支撑 --"
             hits.append(
                 f"- **{r['name']}**（{code.upper()}）分时{label}信号 {span}："
                 + "、".join(f"`{x}`" for x in names)
-                + f"｜最新 {last['hhmm']}：趋势线 {last['trend']:.1f}，"
-                  f"现价 {last['close']:.3f}，中线1 {last['mid']:.3f}"
+                + f"｜现价 **{price:.3f}**（{chg_txt}），{lv_txt}"
             )
     return hits, pending, "/".join(dict.fromkeys(sources))
 
@@ -1284,7 +1337,7 @@ def main():
     sig_source = ""
     try:
         sig_hits, pending_cursors, sig_source = check_tdx_signals(
-            rules, state, now)
+            rules, state, now, prices, SNAPSHOT_CHANGES)
         hits.extend(sig_hits)
     except Exception as e:
         log(f"分时信号检查异常（价格阈值不受影响）：{type(e).__name__}: {e}")
