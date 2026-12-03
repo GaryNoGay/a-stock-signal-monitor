@@ -25,7 +25,7 @@
   新浪 quotes.sina.cn scale=1 -> 320 根跨日 1 分钟 OHLC（字段最规范）
   腾讯 web.ifzq.gtimg.cn 分时  -> 当日每分钟一个价，近似构造 OHLC（降级）
 
-信号清单（买 4 类 + 卖 4 类 + 叠加 1 类）
+信号清单（买 4 类 + 卖 4 类 + 叠加 2 类）
   买：★买(BB0) / 下单买入(BB) / 准备买入(AA) / 低吸买点
   卖：★卖(DD0) / 下单卖出(DD) / 准备卖出(CC) / 高抛卖点
       过滤：现价距中线1 超过 SELL_NEAR_MID_PCT（默认 1%）的卖点丢弃，
@@ -34,6 +34,10 @@
         （VAR7 为通达信「主力吸货」VAR1~VAR7 公式复现，见 absorb_values；
          门槛为 VAR7 >= 本轮峰值 × STRONG_ABSORB_RATIO，默认 0.4）
         命中时替换掉该分钟的普通买点，避免重复推送；详情保留原买点名称。
+       超强卖点 = 任一分时卖点 且 同一分钟主力出货够强
+        （镜像指标见 distribution_values：高价创 38 分钟新高 + 收盘回落力度，
+         EMA3 平滑后 >= 本轮峰值 × STRONG_DISTRIB_RATIO，默认 0.4），
+        命中时替换该分钟普通卖点，详情保留原卖点名称；同样受中线过滤约束。
   买点过滤：普通买点须低于中线1 至少 BUY_BELOW_MID_PCT（默认 0.5%），
             紧贴中线的买点误报率高（实测涨概率 17% vs 深跌后 79%）。
             在超强买点判断之后执行，超强买点不受影响；设 0 关闭过滤。
@@ -303,6 +307,13 @@ def midline_series(bars):
 # 4~5 次/天。想更宽松调低（如 0.3），想更严格调高（如 0.5）。
 STRONG_ABSORB_RATIO = 0.4
 
+# 超强卖点的出货强度门槛：VAR7 >= 该股本轮K线峰值 × 此比例。
+# 与买点保持同一相对口径（不同股票量级差异大，不能用绝对值）。
+# 实测 13 只票 320 根分钟线：比例 0.4 时 51 个卖点中 22 个升级，
+# 升级样本 15 分钟后平均 -0.38%、上涨占比 9%（全部卖点为 -0.24% / 16%）。
+# 想更宽松调低，想更严格调高。
+STRONG_DISTRIB_RATIO = 0.4
+
 # 卖点过滤：只有「现价距中线1不超过此百分比」时才认可卖出信号。
 # 原公式要求 C>中线1 才报卖点，导致股价远离中线（仍在强势区）时也反复喊卖，
 # 实测这类卖点之后 15 分钟反而上涨（真跌仅约 1 成，与随机时点无异）。
@@ -382,6 +393,58 @@ def absorb_values(bars):
     return [(var7[i] / 618) * var6[i] for i in range(n)]
 
 
+def distribution_values(bars):
+    """「主力出货」强度（主力吸货的镜像），1 分钟周期，与 bars 等长。
+
+    构造思路（吸货是「创新低时有人接」，出货是「创新高时有人抛」）：
+      1. 用收盘价回落力度替代吸货公式里的下影力度：
+         VAR1:=REF(CLOSE,1);
+         VAR2:=SMA(ABS(CLOSE-VAR1),3,1)/SMA(MAX(VAR1-CLOSE,0),3,1)*100;
+      2. VAR3:=EMA(VAR2*10,3)（股票 CLOSE*1.2 恒真，同吸货公式）；
+      3. VAR4:=HHV(HIGH,38)，VAR5:=HHV(VAR3,38)；
+      4. VAR7:=EMA(IF(HIGH>=VAR4,(VAR3+VAR5*2)/2,0),3)/618。
+    即：只在价格冲到近 38 分钟新高、且收盘回落（卖压）明显时给出强度。
+    经 EMA 平滑后同样不能看 VAR7>0，须与本轮峰值比较（STRONG_DISTRIB_RATIO）。
+    纯 OHLC 计算，不依赖成交量，三路行情源都能算。
+    """
+    n = len(bars)
+    high = [b["high"] for b in bars]
+    close = [b["close"] for b in bars]
+
+    # VAR1 / VAR2：收盘回落力度（d<0 即收盘走低时分子放大）
+    var1 = [None] + close[:-1]
+    absd, down = [], []
+    for i in range(n):
+        d = 0.0 if var1[i] is None else close[i] - var1[i]
+        absd.append(abs(d))
+        down.append(max(-d, 0.0))
+    sma_abs = sma(absd, 3, 1)
+    sma_down = sma(down, 3, 1)
+    var2 = []
+    for i in range(n):
+        den = sma_down[i]
+        var2.append(sma_abs[i] / den * 100
+                    if den is not None and abs(den) > 1e-12 else 0.0)
+
+    # VAR3:=EMA(VAR2*10,3)（CLOSE*1.2 对股票恒 >0）
+    var3 = ema([v * 10 for v in var2], 3)
+
+    # VAR4 / VAR5：近 38 分钟高点与力度峰值
+    var4 = hhv(high, 38)
+    var5 = hhv(var3, 38)
+
+    # VAR7:=EMA(IF(HIGH>=VAR4,(VAR3+VAR5*2)/2,0),3)/618
+    inner = []
+    for i in range(n):
+        if (var4[i] is not None and var5[i] is not None
+                and high[i] >= var4[i]):
+            inner.append((var3[i] + var5[i] * 2) / 2)
+        else:
+            inner.append(0.0)
+    var7 = ema(inner, 3)
+    return [v / 618 for v in var7]
+
+
 def _fmt(v, nd=2):
     return "-" if v is None else f"{v:.{nd}f}"
 
@@ -425,6 +488,9 @@ def analyze(bars):
     absorb = absorb_values(bars)   # 主力吸筹 VAR7，与 bars 等长
     absorb_peak = max(absorb) if absorb else 0.0
     absorb_line = absorb_peak * STRONG_ABSORB_RATIO  # 强度门槛（相对本轮峰值）
+    distrib = distribution_values(bars)   # 主力出货 VAR7，与 bars 等长
+    distrib_peak = max(distrib) if distrib else 0.0
+    distrib_line = distrib_peak * STRONG_DISTRIB_RATIO
 
     t1, t2 = ref(trend, 1), ref(trend, 2)
     g1, g2 = ref(G, 1), ref(G, 2)
@@ -528,6 +594,18 @@ def analyze(bars):
         if t > 95:
             add("高抛卖点", "sell", "state", "趋势线高于 95，" + base)
 
+        # 超强卖点：任一分时卖点 + 同一分钟主力出货放量（VAR7>=峰值×门槛）→ 升级提示。
+        # 与买点对称：出货强度是独立的筛选条件，命中后替换该分钟普通卖点避免重复。
+        # 去重节奏取最宽松者（state 优先于 cross）；仍受下方中线过滤约束。
+        sell_hits = [s for s in signals[sell_start:] if s["side"] == "sell"]
+        if sell_hits and distrib[i] >= distrib_line and distrib_line > 0:
+            del signals[sell_start:]
+            orig_names = list(dict.fromkeys(s["name"] for s in sell_hits))
+            kind = "state" if any(s["kind"] == "state" for s in sell_hits) else "cross"
+            add("超强卖点", "sell", kind,
+                f"分时卖点（{'、'.join(orig_names)}）叠加主力出货放量 "
+                f"VAR7={distrib[i]:.2f}（门槛 {distrib_line:.2f}），" + base)
+
         # 统一过滤卖点：现价距中线1 超过阈值则丢弃（强势区假卖点）。
         # 用绝对值，因为卖出信号本就要求 C>中线1，即 c/m-1 恒为正。
         if SELL_NEAR_MID_PCT > 0:
@@ -539,7 +617,8 @@ def analyze(bars):
         out.append({"ts": b["ts"], "date": b["date"],
                     "hhmm": b["ts"][8:10] + ":" + b["ts"][10:12],
                     "close": c, "trend": t, "mid": m, "g": G[i],
-                    "absorb": absorb[i], "signals": signals})
+                    "absorb": absorb[i], "distrib": distrib[i],
+                    "signals": signals})
     return out
 
 
