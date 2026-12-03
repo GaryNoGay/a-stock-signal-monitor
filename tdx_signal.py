@@ -402,7 +402,8 @@ def distribution_values(bars):
          VAR2:=SMA(ABS(CLOSE-VAR1),3,1)/SMA(MAX(VAR1-CLOSE,0),3,1)*100;
       2. VAR3:=EMA(VAR2*10,3)（股票 CLOSE*1.2 恒真，同吸货公式）；
       3. VAR4:=HHV(HIGH,38)，VAR5:=HHV(VAR3,38)；
-      4. VAR7:=EMA(IF(HIGH>=VAR4,(VAR3+VAR5*2)/2,0),3)/618。
+      4. VAR6:=IF(HHV(HIGH,90),1,0)，与吸货的 IF(LLV(LOW,90),1,0) 对称；
+      5. VAR7:=EMA(IF(HIGH>=VAR4,(VAR3+VAR5*2)/2,0),3)/618*VAR6。
     即：只在价格冲到近 38 分钟新高、且收盘回落（卖压）明显时给出强度。
     经 EMA 平滑后同样不能看 VAR7>0，须与本轮峰值比较（STRONG_DISTRIB_RATIO）。
     纯 OHLC 计算，不依赖成交量，三路行情源都能算。
@@ -433,7 +434,11 @@ def distribution_values(bars):
     var4 = hhv(high, 38)
     var5 = hhv(var3, 38)
 
-    # VAR7:=EMA(IF(HIGH>=VAR4,(VAR3+VAR5*2)/2,0),3)/618
+    # VAR6 / VAR7：与吸货公式完全对称的 90 分钟有效标记
+    var6_raw = hhv(high, 90)
+    var6 = [1.0 if (v is not None and v != 0) else 0.0 for v in var6_raw]
+
+    # VAR7:=EMA(IF(HIGH>=VAR4,(VAR3+VAR5*2)/2,0),3)/618*VAR6
     inner = []
     for i in range(n):
         if (var4[i] is not None and var5[i] is not None
@@ -442,7 +447,7 @@ def distribution_values(bars):
         else:
             inner.append(0.0)
     var7 = ema(inner, 3)
-    return [v / 618 for v in var7]
+    return [(var7[i] / 618) * var6[i] for i in range(n)]
 
 
 def _fmt(v, nd=2):
