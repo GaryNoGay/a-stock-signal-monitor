@@ -35,7 +35,7 @@
   PICKER_TIME        选填  选股触发时刻（北京时间 HH:MM），默认 14:30
   PICKER_FORCE       选填  设为 1 时无视时间窗口立即选股（仅调试用）
   AUCTION_ENABLED    选填  设为 0 关闭集合竞价选股（默认开启）
-  AUCTION_TIME       选填  竞价快照抓取时刻（北京时间 HH:MM），默认 09:30（撮合后）
+  AUCTION_TIME       选填  竞价快照抓取时刻（北京时间 HH:MM），默认 09:25（9:25 撮合出开盘价，抢先提醒）
   AUCTION_FORCE      选填  设为 1 时无视时间窗口立即抓竞价快照（仅调试用）
   AUCTION_RISE_MIN   选填  竞价高开下限%，默认 2；AUCTION_RISE_MAX 上限%，默认 7
   AUCTION_VOL_RATIO_MIN 选填 竞价量比下限，默认 1.5
@@ -133,7 +133,7 @@ PICKER_FORCE = env("PICKER_FORCE") == "1"
 
 # 集合竞价选股：默认开启，仅在 AUCTION_TIME 附近 ±3 分钟那轮执行（每天一次）
 AUCTION_ENABLED = env("AUCTION_ENABLED", "1") != "0"
-AUCTION_TIME = env("AUCTION_TIME", "09:30")
+AUCTION_TIME = env("AUCTION_TIME", "09:25")
 AUCTION_FORCE = env("AUCTION_FORCE") == "1"
 
 # 压力/支撑位计算：默认开启，仅在 14:45 那轮执行（显式设 0 才关闭）
@@ -484,6 +484,16 @@ def send_dingtalk(title, markdown_text):
 
 
 # SECTION: tdx signal
+def fmt_signal_name(name):
+    """钉钉消息里的信号名样式：买入/超强标红，下单卖出标绿加粗，其余保持代码样式。
+    钉钉 markdown 支持 <font color=...> 标签，颜色用十六进制确保各端一致。"""
+    if name in ("下单买入", "超强买点"):
+        return f'<font color=#FF0000>{name}</font>'
+    if name == "下单卖出":
+        return f'**<font color=#00FF00>{name}</font>**'
+    return f"`{name}`"
+
+
 def check_tdx_signals(rules, state, now, prices=None, changes=None):
     """回放 1 分钟 K 线，检测通达信分时买卖指标信号。
 
@@ -610,7 +620,7 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None):
                 lv_txt = "压力/支撑 --"
             hits.append(
                 f"- **{r['name']}**（{code.upper()}）分时{label}信号 {span}："
-                + "、".join(f"`{x}`" for x in names)
+                + "、".join(fmt_signal_name(x) for x in names)
                 + f"｜现价 **{price:.3f}**（{chg_txt}），{lv_txt}"
             )
     return hits, pending, "/".join(dict.fromkeys(sources))
