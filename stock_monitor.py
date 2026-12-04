@@ -1105,6 +1105,31 @@ def _fmt_price(v):
         return "-"
 
 
+def _join_sector_leaders(leaders):
+    """领涨股统一展示：名称（代码）现价 x（+x%）。"""
+    return "、".join(
+        f"{fmt_stock(nm, sc)} 现价 **{_fmt_price(price)}**（{_fmt_pct(pct)}）"
+        for nm, pct, sc, price in leaders)
+
+
+def _fmt_sector_leaders(code, fallback_leader="", cache=None):
+    """取板块领涨前三（已剔除科创/北证/ST）；失败时回退榜单自带的
+    f128 领涨股名，并同样挡掉 ST/退市。返回可直接拼进消息的文本。"""
+    leaders = None
+    if cache is not None and code in cache:
+        leaders = cache[code]
+    else:
+        leaders = fetch_sector_leaders(code, SECTOR_LEADER_N)
+        if cache is not None:
+            cache[code] = leaders
+    if leaders:
+        return _join_sector_leaders(leaders)
+    name = str(fallback_leader or "").strip()
+    if name and "ST" not in name.upper() and "退" not in name:
+        return fmt_stock(name)
+    return ""
+
+
 def run_sector(state, now):
     """板块轮动：涨幅前三 + 排名快速上升的板块。
 
@@ -1142,11 +1167,13 @@ def run_sector(state, now):
         old_top_key = "|".join(old_top)
     else:
         old_top_key = str(old_top)
+    leader_cache = {}
     if SECTOR_FORCE or (top_codes and "|".join(top_codes) != old_top_key):
         parts = []
         for i, (code, name, pct, flow, up, down, leader) in enumerate(top, 1):
+            lead_text = _fmt_sector_leaders(code, leader, leader_cache)
             parts.append(f"{i}.{fmt_sector(name)} {_fmt_pct(pct)}"
-                         + (f"（领涨 {fmt_stock(leader)}）" if leader else ""))
+                         + (f"（领涨 {lead_text}）" if lead_text else ""))
         lines.append(f"- {fmt_type('板块前三')} " + "｜".join(parts))
         log(f"板块前三变化：{' / '.join(parts)}")
 
@@ -1181,15 +1208,7 @@ def run_sector(state, now):
         arrow = f"第{prank}名 → 第{info['r']}名" if prank else f"进入第{info['r']}名"
         # 板块内涨幅前三领涨股（已剔除科创/北证/ST，含现价+涨幅），
         # 失败则回退到榜单自带的 f128 领涨股名
-        leaders = fetch_sector_leaders(code, SECTOR_LEADER_N)
-        if leaders:
-            lead_text = "、".join(
-                f"{fmt_stock(nm, sc)} 现价 **{_fmt_price(price)}**（{_fmt_pct(pct)}）"
-                for nm, pct, sc, price in leaders)
-        else:
-            # 兜底只有领涨股名称、没有代码，至少把 ST 名称也挡掉
-            lead_text = (fmt_stock(info["l"])
-                         if info["l"] and "ST" not in info["l"].upper() else "")
+        lead_text = _fmt_sector_leaders(code, info["l"], leader_cache)
         lines.append(
             f"- {fmt_type('板块跃升')} {fmt_sector(info['n'])}：{arrow}（{desc}），"
             f"涨幅 **{_fmt_pct(info['p'])}**"
