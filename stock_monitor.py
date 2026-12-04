@@ -1017,16 +1017,31 @@ def fetch_sector_ranks():
 
 SECTOR_LEADERS_URL = ("https://push2.eastmoney.com/api/qt/clist/get"
                       "?pn=1&pz={n}&po=1&np=1&fltt=2&invt=2&fid=f3"
-                      "&fs=b:{code}&fields=f12,f14,f3")
+                      "&fs=b:{code}&fields=f12,f14,f3,f2")
+
+
+def _is_excluded_leader(code, name):
+    """板块领涨股排除科创板、北证与 ST/退市股（创业板保留）。"""
+    c = str(code or "").strip()
+    n = str(name or "").strip().upper()
+    if not c or "ST" in n or "退" in n:
+        return True
+    if c.startswith(("688", "689")):          # 科创板
+        return True
+    if c.startswith(("4", "8", "92")):        # 北交所（43/83/87/920 开头）
+        return True
+    return False
 
 
 def fetch_sector_leaders(code, n=None):
-    """查某板块内涨幅前 n 只个股，返回 [(名称, 涨幅%, 代码), ...]；失败返回空列表。
-    板块榜单接口的 f128 只给 1 只领涨股且无涨幅，故用板块成分股榜取前三。
+    """查某板块内涨幅前 n 只个股（剔除科创/北证/ST），返回
+    [(名称, 涨幅%, 代码, 现价), ...]；失败返回空列表。
+    板块榜单接口的 f128 只给 1 只领涨股且无涨幅，故用板块成分股榜取前三；
+    先多取一批候选再过滤，避免剔完后不足 n 只。
     """
     n = n or SECTOR_LEADER_N
     try:
-        url = SECTOR_LEADERS_URL.format(code=code, n=n)
+        url = SECTOR_LEADERS_URL.format(code=code, n=max(30, n * 8))
         raw = None
         for i in range(3):
             try:
@@ -1041,9 +1056,10 @@ def fetch_sector_leaders(code, n=None):
         out = []
         for x in diff:
             name = str(x.get("f14") or "").strip()
-            if not name:
+            sc = str(x.get("f12") or "").strip()
+            if not name or _is_excluded_leader(sc, name):
                 continue
-            out.append((name, _num(x.get("f3")), str(x.get("f12") or "").strip()))
+            out.append((name, _num(x.get("f3")), sc, _num(x.get("f2"))))
         return out[:n]
     except Exception as e:
         log(f"板块领涨股抓取失败 {code}：{type(e).__name__}: {e}")
@@ -1053,6 +1069,13 @@ def fetch_sector_leaders(code, n=None):
 def _fmt_pct(v):
     try:
         return f"{float(v):+.2f}%"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _fmt_price(v):
+    try:
+        return f"{float(v):.2f}"
     except (TypeError, ValueError):
         return "-"
 
@@ -1131,13 +1154,17 @@ def run_sector(state, now):
             continue
         fired[key] = f"{now:%H:%M:%S}"
         arrow = f"第{prank}名 → 第{info['r']}名" if prank else f"进入第{info['r']}名"
-        # 板块内涨幅前三领涨股（含各自涨幅），失败则回退到榜单自带的 f128 领涨股名
+        # 板块内涨幅前三领涨股（已剔除科创/北证/ST，含现价+涨幅），
+        # 失败则回退到榜单自带的 f128 领涨股名
         leaders = fetch_sector_leaders(code, SECTOR_LEADER_N)
         if leaders:
             lead_text = "、".join(
-                f"{fmt_stock(nm, sc)}({_fmt_pct(pct)})" for nm, pct, sc in leaders)
+                f"{fmt_stock(nm, sc)} 现价 **{_fmt_price(price)}**（{_fmt_pct(pct)}）"
+                for nm, pct, sc, price in leaders)
         else:
-            lead_text = fmt_stock(info["l"]) if info["l"] else ""
+            # 兜底只有领涨股名称、没有代码，至少把 ST 名称也挡掉
+            lead_text = (fmt_stock(info["l"])
+                         if info["l"] and "ST" not in info["l"].upper() else "")
         lines.append(
             f"- {fmt_type('板块跃升')} {fmt_sector(info['n'])}：{arrow}（{desc}），"
             f"涨幅 **{_fmt_pct(info['p'])}**"
