@@ -25,7 +25,9 @@
 
   DINGTALK_WEBHOOK   必填  钉钉机器人 Webhook 完整地址
   DINGTALK_SECRET    选填  机器人「加签」密钥（SEC 开头）；用关键词模式则留空
-  DINGTALK_KEYWORD   选填  消息里必带的关键词，默认「股价预警」
+  DINGTALK_TITLE     选填  钉钉消息标题（界面显示），默认「重要提醒」
+  DINGTALK_KEYWORD   选填  机器人安全校验关键词，默认「股价预警」；正文会隐藏携带，
+                           界面上看不到，仅用于避免 310000 拒收
   STOCK_RULES        选填  监控规则，JSON 或多行文本，格式见 load_rules()；
                            留空时使用 DEFAULT_RULES 的默认规则
   SIGNAL_ENABLED     选填  设为 0 时关闭分时指标信号（价格阈值仍照常监控）
@@ -106,6 +108,10 @@ def env(name, default=""):
 
 WEBHOOK = env("DINGTALK_WEBHOOK")
 SECRET = env("DINGTALK_SECRET")
+# 显示标题与安全关键词分离：群消息标题显示 DINGTITLE（默认「重要提醒」）；
+# KEYWORD 仍保留「股价预警」，只在正文里以 HTML 注释携带，满足钉钉机器人
+# 自定义关键词校验（旧机器人安全设置不用改），用户界面不会看到这个词。
+DINGTITLE = env("DINGTALK_TITLE", "重要提醒")
 KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 
 # 默认监控规则（兜底用）：10 只股票，价格阈值留空=只盯分时买卖信号。
@@ -1514,11 +1520,15 @@ def main():
         src_label += f"＋{hot_source}"
     if sector_source:
         src_label += f"＋{sector_source}"
-    text = (f"### {KEYWORD}\n\n"
+    text = (f"### {DINGTITLE}\n\n"
             + "\n".join(hits)
             + f"\n\n> 数据源：{src_label}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+    # 钉钉自定义关键词校验扫描原始 markdown；HTML 注释不显示但会被计入，
+    # 这样旧机器人安全设置（股价预警）无需改动即可继续推送。
+    if KEYWORD and KEYWORD not in text:
+        text += f"\n\n<!-- {KEYWORD} -->"
 
-    if send_dingtalk(KEYWORD, text):
+    if send_dingtalk(DINGTITLE, text):
         log(f"推送成功，共 {len(hits)} 条告警")
         state["sig_cursor"].update(pending_cursors)
         if hot_snapshot:

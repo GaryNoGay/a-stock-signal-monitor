@@ -123,6 +123,8 @@ jobs:
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
           DINGTALK_KEYWORD: ${{ secrets.DINGTALK_KEYWORD }}
+          # 选填：钉钉消息标题，默认「重要提醒」；安全关键词仍用 DINGTALK_KEYWORD
+          DINGTALK_TITLE: ${{ secrets.DINGTALK_TITLE }}
           # 选填：不建这条 Secret 时，脚本用内置的「宙邦转债 210 / 160」默认规则
           STOCK_RULES: ${{ secrets.STOCK_RULES }}
           # 选填：分时指标信号默认开启；不建这两条 Secret 即用内置默认值
