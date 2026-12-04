@@ -494,6 +494,27 @@ STRONG_SELL_SIGNAL_NAMES = ("超强卖点",)
 BUY_SIGNAL_NAMES = NORMAL_BUY_SIGNAL_NAMES + STRONG_BUY_SIGNAL_NAMES
 SELL_SIGNAL_NAMES = NORMAL_SELL_SIGNAL_NAMES + STRONG_SELL_SIGNAL_NAMES
 
+# 消息元素着色：股票名称蓝色（统一带代码）、板块名称紫色、提示类型橙色。
+STOCK_NAME_COLOR = "#1E90FF"
+SECTOR_NAME_COLOR = "#8A2BE2"
+ALERT_TYPE_COLOR = "#FF8C00"
+
+
+def fmt_stock(name, code=None):
+    """股票名称统一带代码并标蓝；没有代码时（如板块领涨股名）只标蓝。"""
+    text = f"{name}（{str(code).upper()}）" if code else str(name)
+    return f'**<font color={STOCK_NAME_COLOR}>{text}</font>**'
+
+
+def fmt_sector(name):
+    """板块名称标紫。"""
+    return f'**<font color={SECTOR_NAME_COLOR}>{name}</font>**'
+
+
+def fmt_type(text):
+    """提示类型标橙，例如「板块跃升」「热榜新面孔」。"""
+    return f'**<font color={ALERT_TYPE_COLOR}>{text}</font>**'
+
 
 def fmt_signal_name(name):
     """钉钉消息里的信号名样式：超强信号深色、普通信号浅色，全部加粗。
@@ -634,7 +655,7 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None):
             else:
                 lv_txt = "压力/支撑 --"
             hits.append(
-                f"- **{r['name']}**（{code.upper()}）分时{label}信号 {span}："
+                f"- {fmt_stock(r['name'], code)} {fmt_type(f'分时{label}信号')} {span}："
                 + "、".join(fmt_signal_name(x) for x in names)
                 + f"｜现价 **{price:.3f}**（{chg_txt}），{lv_txt}"
             )
@@ -829,10 +850,10 @@ def run_auto_add(hits, state, now):
 
         auto[code] = {"name": rec.get("name", code), "added": today}
         name = rec.get("name", code)
-        msg = (f"- **自动加入监控** {name}（{code.upper()}）"
+        msg = (f"- {fmt_type('自动加入监控')} {fmt_stock(name, code)}"
                f"连续 {rec['days']} 日入选，已纳入分时买卖信号监控")
         if replaced:
-            msg += f"；替换最早加入的 {replaced}"
+            msg += f"；替换最早加入的 {fmt_stock(replaced)}"
         added.append(msg)
         log(f"自动加入监控：{name}({code}) 连续 {rec['days']} 日入选"
             + (f"，替换 {replaced}" if replaced else ""))
@@ -912,7 +933,7 @@ def run_hot(state, now):
                 rise_s, rate_s = str(rise), str(rate)
             extra = " ".join(x for x in (pop, concepts) if x)
             lines.append(
-                f"- **热榜新面孔** 第{rank}名 {name}（{code}）"
+                f"- {fmt_type('热榜新面孔')} 第{rank}名 {fmt_stock(name, code)}"
                 f"涨幅 **{rise_s}**，热度 {rate_s}"
                 + (f"，{extra}" if extra else "")
             )
@@ -946,7 +967,8 @@ def run_hot(state, now):
                 continue
             fired[key] = f"{now:%H:%M:%S}"
             lines.append(
-                f"- **人气飙升** {v['n']}（{code}）第{prank}名 → 第{v['r']}名"
+                f"- {fmt_type('人气飙升')} {fmt_stock(v['n'], code)}"
+                f"第{prank}名 → 第{v['r']}名"
                 f"（↑{rise}位），涨幅 **{_fmt_pct(v['p'])}**"
             )
             log(f"人气飙升：{v['n']} 第{prank}→第{v['r']}名 ↑{rise}位")
@@ -999,7 +1021,7 @@ SECTOR_LEADERS_URL = ("https://push2.eastmoney.com/api/qt/clist/get"
 
 
 def fetch_sector_leaders(code, n=None):
-    """查某板块内涨幅前 n 只个股，返回 [(名称, 涨幅%), ...]；失败返回空列表。
+    """查某板块内涨幅前 n 只个股，返回 [(名称, 涨幅%, 代码), ...]；失败返回空列表。
     板块榜单接口的 f128 只给 1 只领涨股且无涨幅，故用板块成分股榜取前三。
     """
     n = n or SECTOR_LEADER_N
@@ -1021,7 +1043,7 @@ def fetch_sector_leaders(code, n=None):
             name = str(x.get("f14") or "").strip()
             if not name:
                 continue
-            out.append((name, _num(x.get("f3"))))
+            out.append((name, _num(x.get("f3")), str(x.get("f12") or "").strip()))
         return out[:n]
     except Exception as e:
         log(f"板块领涨股抓取失败 {code}：{type(e).__name__}: {e}")
@@ -1075,9 +1097,9 @@ def run_sector(state, now):
     if SECTOR_FORCE or (top_codes and "|".join(top_codes) != old_top_key):
         parts = []
         for i, (code, name, pct, flow, up, down, leader) in enumerate(top, 1):
-            parts.append(f"{i}.{name} {_fmt_pct(pct)}"
-                         + (f"（领涨 {leader}）" if leader else ""))
-        lines.append("- **板块前三** " + "｜".join(parts))
+            parts.append(f"{i}.{fmt_sector(name)} {_fmt_pct(pct)}"
+                         + (f"（领涨 {fmt_stock(leader)}）" if leader else ""))
+        lines.append(f"- {fmt_type('板块前三')} " + "｜".join(parts))
         log(f"板块前三变化：{' / '.join(parts)}")
 
     # 2) 排名跃升：与上轮快照比较，只在前 SECTOR_POOL 名内比较，过滤尾部噪声
@@ -1112,11 +1134,12 @@ def run_sector(state, now):
         # 板块内涨幅前三领涨股（含各自涨幅），失败则回退到榜单自带的 f128 领涨股名
         leaders = fetch_sector_leaders(code, SECTOR_LEADER_N)
         if leaders:
-            lead_text = "、".join(f"{nm}({_fmt_pct(pct)})" for nm, pct in leaders)
+            lead_text = "、".join(
+                f"{fmt_stock(nm, sc)}({_fmt_pct(pct)})" for nm, pct, sc in leaders)
         else:
-            lead_text = info["l"] or ""
+            lead_text = fmt_stock(info["l"]) if info["l"] else ""
         lines.append(
-            f"- **板块跃升** {info['n']}：{arrow}（{desc}），"
+            f"- {fmt_type('板块跃升')} {fmt_sector(info['n'])}：{arrow}（{desc}），"
             f"涨幅 **{_fmt_pct(info['p'])}**"
             + (f"，领涨 {lead_text}" if lead_text else "")
         )
@@ -1166,12 +1189,12 @@ def run_auction(now, state):
     state["fired"][day_key] = f"{now:%H:%M:%S}"
     lines = []
     if not hits:
-        lines.append("- **集合竞价选股**：今日无标的符合竞价放量高开条件")
+        lines.append(f"- {fmt_type('集合竞价选股')}：今日无标的符合竞价放量高开条件")
         return lines, "东财竞价快照"
 
     for h in hits:
         lines.append(
-            f"- **竞价选股** {h['name']}（{h['code'].upper()}）"
+            f"- {fmt_type('竞价选股')} {fmt_stock(h['name'], h['code'])}"
             f"竞价高开 **{h['auction_rise']:+.2f}%**，量比 {h['vol_ratio']:.2f}，"
             f"竞价额 {h['amount_wan']}万，流通市值 {h['mv_yi']}亿"
         )
@@ -1220,7 +1243,7 @@ def run_picker(now, state):
     rise_hits = stats.get("rise_hits") or []
     leader_hits = stats.get("rps_leader_hits") or []
     if not hits and not rise_hits and not leader_hits:
-        lines.append("- **全市场选股**：今日无标的命中突破/回踩条件"
+        lines.append(f"- {fmt_type('全市场选股')}：今日无标的命中突破/回踩条件"
                      + ("（RPS 跃升/强势区间已关闭）"
                         if not stock_picker.RPS_RISE_ENABLED and not stock_picker.RPS_LEADER_ENABLED else ""))
         return lines, "东财日K线"
@@ -1230,18 +1253,19 @@ def run_picker(now, state):
                   else "突破后第 %s 天回踩" % h["days"])
         rps = h.get("rps")
         rps_s = f"，RPS **{rps}**" if rps is not None else ""
+        type_label = fmt_type(f"选股·{h['signal']}")
         lines.append(
-            f"- **选股·{h['signal']}** {h['name']}（{h['code'].upper()}）"
+            f"- {type_label} {fmt_stock(h['name'], h['code'])}"
             f"现价 **{h['price']:.2f}**，突破位 {h['level']:.2f}，{detail}{rps_s}"
         )
 
     # 第二组：RPS 排名跃升最快（与突破/回踩相互独立，可同时命中）
     if rise_hits:
         lookback = stock_picker.RPS_RISE_LOOKBACK
-        lines.append(f"- **选股·RPS跃升**（近{lookback}个交易日相对强度排名上升最快）：")
+        lines.append(f"- {fmt_type('选股·RPS跃升')}（近{lookback}个交易日相对强度排名上升最快）：")
         for h in rise_hits:
             lines.append(
-                f"  - {h['name']}（{h['code'].upper()}）现价 **{h['price']:.2f}**，"
+                f"  - {fmt_stock(h['name'], h['code'])}现价 **{h['price']:.2f}**，"
                 f"RPS {h['rps_prev']} → **{h['rps_now']}**（↑{h['rise']}位）"
             )
 
@@ -1249,14 +1273,14 @@ def run_picker(now, state):
     if leader_hits:
         lo, hi = stock_picker.RPS_BAND_MIN, stock_picker.RPS_BAND_MAX
         lines.append(
-            f"- **选股·RPS强势区间 {lo}~{hi-1}（{len(leader_hits)}只）**"
+            f"- {fmt_type(f'选股·RPS强势区间 {lo}~{hi-1}（{len(leader_hits)}只）')}"
             f"（全市场过去 {stock_picker.RPS_PERIOD} 日相对强度排名 {lo}~{hi-1}、"
             f"分数最低的 {len(leader_hits)} 只；RPS≥{hi} 算过热已剔除；"
             "已剔除ST/科创/北证/连续三年亏损，市值50-2000亿）："
         )
         for i, h in enumerate(leader_hits, 1):
             lines.append(
-                f"  - {i}. {h['name']}（{h['code'].upper()}）"
+                f"  - {i}. {fmt_stock(h['name'], h['code'])}"
                 f"现价 **{h['price']:.2f}**，RPS **{h['rps']}**，"
                 f"{stock_picker.RPS_PERIOD}日涨幅 **{h['chg']:+.1f}%**"
             )
@@ -1353,8 +1377,8 @@ def main():
             fired[key] = f"{now:%H:%M:%S}"
             log(f"  -> 触发：{verb} {limit}")
             hits.append(
-                f"- **{r['name']}**（{r['code'].upper()}）"
-                f"{verb} **{limit}**，现价 **{price}**"
+                f"- {fmt_stock(r['name'], r['code'])} {fmt_type(verb)}"
+                f" **{limit}**，现价 **{price}**"
             )
 
     # 分时买卖指标信号（与价格阈值并行；异常不能影响价格监控这条主线）
