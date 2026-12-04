@@ -581,9 +581,9 @@ def analyze(bars):
         # DD1..DD5 -> DD -> 下单卖出(DD=1 AND C>中线1)
         dd1 = _gt(t1[i], 89) and _lt(t1[i], 94) and c89[i]
         dd2 = _gt(t1[i], 94) and _lt(t1[i], 97) and c94[i]
-        # 原式 DD3 写的是 REF(趋势线,1)>97 AND REF(趋势线,1)>99（疑似应为 <99），
-        # 为忠实复现照抄，实际等价于 REF(趋势线,1)>99
-        dd3 = _gt(t1[i], 97) and _gt(t1[i], 99) and c97[i]
+        # DD3 修正：原式误写为 >97 AND >99（等价于 >99，漏掉 97~99 区间），
+        # 应为 >97 AND <99 —— 趋势线位于 97~99 之间下穿 97 时正常触发下单卖出。
+        dd3 = _gt(t1[i], 97) and _lt(t1[i], 99) and c97[i]
         dd4 = _gt(t1[i], 99) and _lt(t1[i], 100) and c99[i]
         dd5 = _gt(t1[i], 100) and c100[i]
         if (dd1 or dd2 or dd3 or dd4 or dd5) and c > m:
