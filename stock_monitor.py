@@ -30,6 +30,8 @@
                            留空时使用 DEFAULT_RULES 的默认规则
   SIGNAL_ENABLED     选填  设为 0 时关闭分时指标信号（价格阈值仍照常监控）
   SIGNAL_CODES       选填  只对这些代码算分时信号，逗号分隔；留空=全部标的
+  REALTIME_PRICE_FIX 选填  设为 0 关闭实时价修正（默认开启）：当前分钟用实时快照价
+                           覆盖收盘价算指标，贴近通达信分时图；只改当前根、历史不动
   PICKER_ENABLED     选填  设为 1 开启 14:30 全市场选股（默认关闭）；
                            只在 14:28-14:33 窗口内执行，其它轮次不跑
   PICKER_TIME        选填  选股触发时刻（北京时间 HH:MM），默认 14:30
@@ -200,6 +202,13 @@ AUX_ALERT_MINUTES = _env_int("AUX_ALERT_MINUTES", 10)
 SIGNAL_ENABLED = env("SIGNAL_ENABLED", "1") != "0"
 SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
                if c.strip()}
+
+# 实时价修正（2026-12-04 新增，默认开启；设 0 关闭恢复纯 K 线口径）：
+# HTTP 分钟 K 线用「分钟结束时刻」做标签，比通达信分时图（分钟开始时刻）晚一分钟，
+# 同一笔成交价错位。盘中把当前分钟的收盘价临时替换为实时快照价再算指标，
+# 趋势线可贴近通达信屏幕显示；历史分钟一律不动，只改 close 不改 high/low。
+# 该修正只对新发生的分钟有效（下一轮该分钟收盘定格后不再改），不回溯历史。
+REALTIME_PRICE_FIX = env("REALTIME_PRICE_FIX", "1") != "0"
 
 
 def log(msg):
@@ -583,8 +592,14 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None):
         code = r["code"]
         if SIGNAL_ONLY and code not in SIGNAL_ONLY:
             continue
+        # 实时价修正（开关 REALTIME_PRICE_FIX=0 可随时关闭）：
+        # 把实时快照价交给 scan，由它判断最后一根是否为当前分钟——是才替换 close，
+        # 让趋势线贴近通达信分时图；盘后或历史分钟一律不动。
+        rt_price = prices.get(code) if REALTIME_PRICE_FIX else None
+        rt_hhmm = cur_hhmm if REALTIME_PRICE_FIX else None
         try:
-            rows, source = tdx_signal.scan(code)
+            rows, source = tdx_signal.scan(
+                code, realtime_price=rt_price, realtime_hhmm=rt_hhmm)
         except Exception as e:
             log(f"{r['name']}({code}) 分时指标计算异常：{type(e).__name__}: {e}")
             continue
@@ -597,10 +612,14 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None):
         log(f"{r['name']}({code})：{source}，共 {len(rows)} 根分钟线，"
             f"末根 {rows[-1]['hhmm']} 趋势线 {rows[-1]['trend']:.1f}｜"
             f"现价 {rows[-1]['close']:.3f}｜中线1 {rows[-1]['mid']:.3f}")
-        # 最后一根若是「当前分钟」，OHLC 尚未走完，把它排除以免信号闪现误报；
-        # 盘后运行时最后一根已收盘，则正常纳入。
-        settled = (rows[:-1] if len(rows) > 1
-                   and rows[-1]["ts"][8:] == cur_hhmm else rows)
+        # 最后一根若是「当前分钟」：
+        #  - 未做实时价修正时，OHLC 尚未走完，排除它以免信号闪现误报；
+        #  - 已用实时快照价修正时，该根 close 就是准确的最新价（等同通达信
+        #    分时图口径），纳入检测。同一根同一信号靠 fired 按时间戳去重，
+        #    下一轮收盘定格后不会重复推送。
+        last_is_current = len(rows) > 1 and rows[-1]["ts"][8:] == cur_hhmm
+        rt_applied = bool(rt_price and last_is_current)
+        settled = rows[:-1] if (last_is_current and not rt_applied) else rows
         if not settled:
             continue
         cursor = settled[-1]["ts"]

@@ -128,6 +128,8 @@ jobs:
           # 选填：分时指标信号默认开启；不建这两条 Secret 即用内置默认值
           SIGNAL_ENABLED: ${{ secrets.SIGNAL_ENABLED }}
           SIGNAL_CODES: ${{ secrets.SIGNAL_CODES }}
+          # 选填：实时价修正默认开启（当前分钟用实时快照价贴近通达信）；设 0 关闭
+          REALTIME_PRICE_FIX: ${{ secrets.REALTIME_PRICE_FIX }}
           # 选填：全市场日线选股，设 1 开启；仅在 PICKER_TIME（默认14:30）±3 分钟内执行
           PICKER_ENABLED: ${{ secrets.PICKER_ENABLED }}
           PICKER_TIME: ${{ secrets.PICKER_TIME }}

@@ -627,9 +627,26 @@ def analyze(bars):
     return out
 
 
-def scan(code, count=320):
-    """对外入口：返回 (逐 bar 结果列表, 源名称)"""
+def scan(code, count=320, realtime_price=None, realtime_hhmm=None):
+    """对外入口：返回 (逐 bar 结果列表, 源名称)。
+
+    realtime_price / realtime_hhmm: 盘中实时快照价及当前时刻 HHMM（如 "0945"）。
+    仅当最后一根的标签 == realtime_hhmm（即它正是当前分钟、K 线尚未走完）时，
+    把它的 close 临时替换为实时价再算指标 —— HTTP K 线用「分钟结束时刻」做标签，
+    比通达信分时图（分钟开始时刻）晚一分钟，同一笔成交价错位；覆盖后趋势线
+    可贴近通达信屏幕显示。盘后最后一根已收盘、或历史分钟，一律不动。
+    只改 close、不改 high/low：抬高 high 会放大 HHV55 分母反压趋势线。
+    """
     bars, source = fetch_bars(code, count)
     if not bars:
         return [], source
+    if (realtime_price is not None and realtime_hhmm
+            and bars[-1]["ts"][8:] == realtime_hhmm):
+        try:
+            px = float(realtime_price)
+            if px > 0:
+                bars = [dict(b) for b in bars]   # 浅拷贝，不改源数据
+                bars[-1]["close"] = px
+        except (TypeError, ValueError):
+            pass
     return analyze(bars), source
