@@ -1055,6 +1055,8 @@ def _is_excluded_leader(code, name):
         return True
     if c.startswith(("4", "8", "92")):        # 北交所（43/83/87/920 开头）
         return True
+    if c.startswith(("200", "900")):          # 沪深 B 股（多数 A 股账户不可交易）
+        return True
     return False
 
 
