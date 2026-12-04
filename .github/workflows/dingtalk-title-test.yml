@@ -1,0 +1,31 @@
+name: 钉钉标题测试
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 发送测试消息
+        env:
+          WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          SECRET: ${{ secrets.DINGTALK_SECRET }}
+        run: |
+          python - <<'PY'
+          import os, json, time, hmac, hashlib, base64, urllib.parse, urllib.request
+          webhook = os.environ['WEBHOOK']
+          secret = os.environ.get('SECRET', '')
+          url = webhook
+          if secret:
+              ts = str(round(time.time() * 1000))
+              s = f"{ts}\n{secret}".encode()
+              sign = urllib.parse.quote_plus(base64.b64encode(hmac.new(secret.encode(), s, hashlib.sha256).digest()))
+              url += ('&' if '?' in url else '?') + f'timestamp={ts}&sign={sign}'
+          text = "### 重要提醒\n\n这是一条标题验证消息\n\n<!-- 股价预警 -->"
+          payload = json.dumps({"msgtype": "markdown", "markdown": {"title": "重要提醒", "text": text}}).encode()
+          req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json;charset=utf-8", "User-Agent": "test"})
+          with urllib.request.urlopen(req, timeout=10) as r:
+              body = r.read().decode()
+          print("钉钉返回:", body)
+          if '"errcode":0' not in body.replace(" ", ""):
+              raise SystemExit(1)
+          PY
