@@ -50,6 +50,11 @@
   LEVEL_TIME         选填  压力支撑计算时刻，默认 14:45
   LEVEL_FORCE        选填  设为 1 时无视时间窗口立即计算（仅调试用）
   LEVEL_LOOKBACK     选填  压力支撑回看交易日数，默认 20（近20日最高/最低价）
+  LEVEL_ALERT        选填  设为 1 恢复压力支撑的两类钉钉提醒（默认 0 = 只后台计算）：
+                           ① 14:45 算完后的「压力支撑位」汇总提醒
+                           ② 盘中突破动态压力/跌破动态支撑的「突破上限/跌破下限」提醒
+                           设 0 时照常算、照常写入 state、照常打印日志，只是不推钉钉
+  LEVEL_SHOW_IN_SIGNAL 选填 设为 0 后，分时买/卖信号里也不再带压力/支撑（默认 1 = 保留）
   AUTO_ADD_DAYS      选填  选股连续入选多少日后自动加入监控，默认 3；设 0 关闭
   AUTO_ADD_MAX       选填  自动加入监控的标的上限，默认 5；满了替换最早加入的，
                            手动配置的标的不参与替换；设 0 不限
@@ -148,6 +153,12 @@ AUCTION_FORCE = env("AUCTION_FORCE") == "1"
 LEVEL_ENABLED = env("LEVEL_ENABLED", "1") != "0"
 LEVEL_TIME = env("LEVEL_TIME", "14:45")
 LEVEL_FORCE = env("LEVEL_FORCE") == "1"
+# 压力/支撑只后台计算、不发钉钉（2026-12-05 起默认）：算完写 state、打印日志，
+# 但①不推「压力支撑位」汇总消息 ②盘中突破/跌破动态阈值也不推提醒。
+# 想恢复原来的两类提醒，把 LEVEL_ALERT 设成 1 即可，代码不用改。
+LEVEL_ALERT = env("LEVEL_ALERT", "0") == "1"
+# 分时买/卖信号里是否继续显示压力/支撑（默认显示；设 0 完全不出现在钉钉里）
+LEVEL_SHOW_IN_SIGNAL = env("LEVEL_SHOW_IN_SIGNAL", "1") != "0"
 
 
 def _env_int(name, default):
@@ -192,7 +203,7 @@ SECTOR_TYPE = env("SECTOR_TYPE", "industry")   # industry / concept
 SECTOR_TOP_N = _env_int("SECTOR_TOP_N", 3)     # 涨幅榜前三板块
 SECTOR_POOL = _env_int("SECTOR_POOL", 100)     # 只比较前 N 名，避免榜单尾部噪声
 SECTOR_JUMP = _env_int("SECTOR_JUMP", 20)      # 排名上升达到多少名算「快速上升」
-SECTOR_LEADER_N = _env_int("SECTOR_LEADER_N", 3)  # 板块跃升时展示涨幅前几只领涨个股及涨幅
+SECTOR_LEADER_N = _env_int("SECTOR_LEADER_N", 3)  # 板块前三/跃升展示涨幅前几只领涨个股及涨幅
 SECTOR_FORCE = env("SECTOR_FORCE") == "1"      # 强制推送一次前三（测试用）
 # 板块轮动检查间隔（分钟）：默认 5 = 每轮检查（cron 每 5 分钟一轮）。
 # 设 10 = 隔轮检查（频率减半），设 15 = 每 15 分钟；同一板块当天仍只提醒一次不会刷屏。
@@ -673,16 +684,20 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None):
             price = (prices or {}).get(code) or last["close"]   # 与涨幅同源，口径一致
             chg = (changes or {}).get(code)
             chg_txt = f"{chg:+.2f}%" if chg is not None else "--"
-            lv = level_for(r, price)
-            if lv:
-                lv_txt = (f"压力 **{lv['high']:.3f}** / 支撑 **{lv['low']:.3f}**"
-                          f"（{lv.get('high_role', '前高')} / {lv.get('low_role', '前低')}）")
-            else:
-                lv_txt = "压力/支撑 --"
+            # 压力/支撑按需展示：LEVEL_SHOW_IN_SIGNAL=0 时既不显示也不去算（省一次日K请求）
+            tail = ""
+            if LEVEL_SHOW_IN_SIGNAL:
+                lv = level_for(r, price)
+                if lv:
+                    lv_txt = (f"压力 **{lv['high']:.3f}** / 支撑 **{lv['low']:.3f}**"
+                              f"（{lv.get('high_role', '前高')} / {lv.get('low_role', '前低')}）")
+                else:
+                    lv_txt = "压力/支撑 --"
+                tail = f"，{lv_txt}"
             hits.append(
                 f"- {fmt_stock(r['name'], code)} {fmt_type(f'分时{label}信号')} {span}："
                 + "、".join(fmt_signal_name(x) for x in names)
-                + f"｜现价 **{price:.3f}**（{chg_txt}），{lv_txt}"
+                + f"｜现价 **{price:.3f}**（{chg_txt}）{tail}"
             )
     return hits, pending, "/".join(dict.fromkeys(sources))
 
@@ -770,9 +785,30 @@ def calc_support_resistance(rules, prices, now):
     return levels
 
 
+def _log_levels_overview(rules, levels, prices):
+    """后台打印全部在监控标的的名称 + 压力/支撑（不发钉钉，日志里核对用）。"""
+    log(f"压力/支撑位总览（后台计算，共 {len(rules)} 只在监控）：")
+    for idx, r in enumerate(rules, 1):
+        code = r["code"]
+        lv = levels.get(code)
+        price = (prices or {}).get(code)
+        ptxt = f"{price:.3f}" if price else "--"
+        head = f"  {idx:>2}. {r['name']}（{code.upper()}）现价 {ptxt}"
+        if lv:
+            log(head
+                + f" ｜ 压力 {lv['high']:.3f}（{lv.get('high_role', '前高')}，{lv.get('high_days', '?')}日前）"
+                + f" ｜ 支撑 {lv['low']:.3f}（{lv.get('low_role', '前低')}，{lv.get('low_days', '?')}日前）")
+        else:
+            log(head + " ｜ 压力/支撑 未算出（日K数据不可用）")
+    if not LEVEL_ALERT:
+        log("（LEVEL_ALERT=0：以上压力/支撑仅后台使用，不会推送钉钉；"
+            "设 LEVEL_ALERT=1 可恢复提醒）")
+
+
 def run_levels(rules, state, now, prices):
     """按时间窗口计算压力/支撑，写入 state 作为当日动态价格上下限。
     返回 (消息行列表, 数据源标签)。异常吞掉，不影响主线。
+    LEVEL_ALERT=0（默认）时只算、只打印，返回空列表 → 不推钉钉。
     """
     if not LEVEL_ENABLED and not LEVEL_FORCE:
         return [], ""
@@ -793,12 +829,21 @@ def run_levels(rules, state, now, prices):
         log(f"压力支撑计算异常（不影响其它信号）：{type(e).__name__}: {e}")
         return [], ""
     if not levels:
-        return ["- **压力支撑位**：本次未算出任何标的的阈值（日K数据不可用）"], "东财日K线"
+        _log_levels_overview(rules, {}, prices)
+        if LEVEL_ALERT:
+            return ["- **压力支撑位**：本次未算出任何标的的阈值（日K数据不可用）"], "东财日K线"
+        return [], ""
 
     # 写入 state：当日动态阈值 + 计算日期（便于日志核对）
     state["dyn_levels"] = levels
     state["dyn_date"] = now.strftime("%Y-%m-%d")
     log(f"已写入 {len(levels)} 只标的的当日压力/支撑阈值")
+
+    # 每天把全部在监控标的的压力/支撑打印到日志（无论是否推钉钉）
+    _log_levels_overview(rules, levels, prices)
+
+    if not LEVEL_ALERT:
+        return [], ""
 
     lines = ["- **压力支撑位**（突破/跌破自动互换角色，已设为当日上下限）："]
     for code, lv in levels.items():
@@ -1434,7 +1479,11 @@ def main():
         high = lv.get("high", r["high"])
         low = lv.get("low", r["low"])
         if lv:
-            log(f"  -> 使用当日动态阈值：压力 {high} / 支撑 {low}")
+            log(f"  -> 使用当日动态阈值：压力 {high} / 支撑 {low}"
+                + ("（仅后台展示，不参与阈值提醒）" if not LEVEL_ALERT else ""))
+        if lv and not LEVEL_ALERT:
+            # LEVEL_ALERT=0：压力/支撑只后台算、不推钉钉，跳过动态阈值的突破/跌破提醒
+            continue
 
         for direction, limit, verb in (("high", high, "突破上限"),
                                        ("low", low, "跌破下限")):

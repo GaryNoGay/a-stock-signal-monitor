@@ -165,6 +165,8 @@ jobs:
           LEVEL_TIME: ${{ secrets.LEVEL_TIME }}
           LEVEL_FORCE: ${{ github.event.inputs.level_force == 'true' && '1' || '' }}
           LEVEL_LOOKBACK: ${{ secrets.LEVEL_LOOKBACK }}
+          LEVEL_ALERT: ${{ secrets.LEVEL_ALERT }}
+          LEVEL_SHOW_IN_SIGNAL: ${{ secrets.LEVEL_SHOW_IN_SIGNAL }}
           # 选填：选股连续入选自动加入监控（默认开启，连续 3 日）
           AUTO_ADD_ENABLED: ${{ secrets.AUTO_ADD_ENABLED }}
           AUTO_ADD_DAYS: ${{ secrets.AUTO_ADD_DAYS }}
