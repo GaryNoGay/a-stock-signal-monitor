@@ -50,6 +50,9 @@
   LEVEL_TIME         选填  压力支撑计算时刻，默认 14:45
   LEVEL_FORCE        选填  设为 1 时无视时间窗口立即计算（仅调试用）
   LEVEL_LOOKBACK     选填  压力支撑回看交易日数，默认 20（近20日最高/最低价）
+  LEVEL_RECENT_BARS  选填  额外把最近 N 日的当日高/低点也当候选，默认 5；设 0 = 只认确认摆动点
+                           原因：最后两根日K永远无法成为「左右各2根确认」的摆动点，
+                           快速拉升时会让支撑停在半个月前（海立 16.72 却取 15.35）
   LEVEL_ALERT        选填  设为 1 恢复压力支撑的两类钉钉提醒（默认 0 = 只后台计算）：
                            ① 14:45 算完后的「压力支撑位」汇总提醒
                            ② 盘中突破动态压力/跌破动态支撑的「突破上限/跌破下限」提醒
@@ -173,6 +176,9 @@ def _env_int(name, default):
 # 按现价判定角色——高点被突破转为支撑、低点被跌破转为压力，再取离现价最近的一档。
 # LEVEL_DEVIATION_MAX 兼作创新高/新低时的上下外推幅度（现价 ± 该百分比）。
 LEVEL_LOOKBACK = _env_int("LEVEL_LOOKBACK", 20)
+# 近 N 日未确认高/低点也纳入候选（默认5）：摆动点要左右各2根确认，最后两根永远当不了，
+# 快速拉升时支持位会滞后半个月（海立 600619 现价16.72、支撑却停在11/24的15.35）。
+LEVEL_RECENT_BARS = _env_int("LEVEL_RECENT_BARS", 5)
 LEVEL_MIN_LOOKBACK = 10
 LEVEL_DEVIATION_MAX = _env_int("LEVEL_DEVIATION_MAX", 10)
 
@@ -745,6 +751,16 @@ def calc_support_resistance(rules, prices, now):
                 continue
             price = prices.get(code) if prices else None
             highs, lows = swing_points(base)
+            # 近 N 日高低点补充候选（去重）：摆动点需左右各2根确认，最后2根永远排除在外；
+            # 连续拉升时按确认摆动点选出的支撑会远低于现价，近期刚被突破的日高点才是有效支撑。
+            if LEVEL_RECENT_BARS > 0:
+                seen_h = {i for _, i in highs}
+                seen_l = {i for _, i in lows}
+                for i in range(max(0, len(base) - LEVEL_RECENT_BARS), len(base)):
+                    if i not in seen_h:
+                        highs.append((base[i]["h"], i))
+                    if i not in seen_l:
+                        lows.append((base[i]["l"], i))
             # 保底：摆动点为空时把区间极值当作候选，保证一定有阈值
             if not highs:
                 highs = [(max(b["h"] for b in base), len(base) - 1)]
