@@ -124,8 +124,16 @@ def pick(feats, mode):
 
 def run():
     result = defaultdict(list)
-    picked_sectors = []
-    for sec_code, sec_name in sector_list()[:40]:
+    # 成分股多的行业板块做兜底：板块涨幅榜接口偶发失败，且当日涨幅榜前列多是
+    # 成分很少的细分板块，不适合做横截面打分（样本不足5只就没法比较三种口径）。
+    fallback = [("BK1036", "半导体"), ("BK0473", "证券Ⅱ"), ("BK0475", "银行Ⅱ"),
+                ("BK0438", "食品饮料"), ("BK1203", "非银金融"), ("BK1210", "交通运输")]
+    pairs = sector_list()[:40] + fallback
+    seen, picked_sectors = set(), []
+    for sec_code, sec_name in pairs:
+        if sec_code in seen:
+            continue
+        seen.add(sec_code)
         mem = constituents(sec_code)
         if len(mem) >= 25:
             picked_sectors.append((sec_code, sec_name, mem))
