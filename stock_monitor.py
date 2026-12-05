@@ -620,6 +620,68 @@ def fmt_signal_name(name):
     return f"`{name}`"
 
 
+# 市场情绪着色：沿用 A 股红涨绿跌习惯；中性信息用红绿之间的橙色。
+SENTIMENT_POS_COLOR = "#C00000"   # 积极：深红
+SENTIMENT_NEG_COLOR = "#008000"   # 消极：深绿
+SENTIMENT_NEU_COLOR = "#FFA500"   # 中性：橙（红绿之间）
+_SENTIMENT_TONE_COLORS = {
+    "positive": SENTIMENT_POS_COLOR,
+    "negative": SENTIMENT_NEG_COLOR,
+    "neutral": SENTIMENT_NEU_COLOR,
+}
+
+
+def fmt_tone(text, tone="neutral"):
+    """按情绪倾向着色加粗：positive 红 / negative 绿 / neutral 橙。"""
+    color = _SENTIMENT_TONE_COLORS.get(tone, SENTIMENT_NEU_COLOR)
+    return f'**<font color={color}>{text}</font>**'
+
+
+def fmt_sentiment_pct(chg, neutral_band=0.2):
+    """指数涨跌幅：上涨红、下跌绿，接近平盘（默认 ±0.2% 内）视为中性。"""
+    if abs(chg) < neutral_band:
+        tone = "neutral"
+    else:
+        tone = "positive" if chg > 0 else "negative"
+    return fmt_tone(f"{chg:+.2f}%", tone)
+
+
+# 触发原因词的情绪倾向。当前判定只产出偏空原因，正向词预留给后续扩展。
+_SENTIMENT_REASON_TONES = {
+    "指数跌幅": "negative",
+    "5分钟急跌": "negative",
+    "上涨家数偏少": "negative",
+    "涨跌比转弱": "negative",
+    "跌停扩散": "negative",
+    "宽度冰点": "negative",
+    "跌停潮": "negative",
+    "指数重挫且宽度恶化": "negative",
+    "指数普涨": "positive",
+    "普涨扩散": "positive",
+    "涨停潮": "positive",
+}
+
+
+def fmt_sentiment_reason(reason):
+    """「宽度冰点」「跌停潮」等消极词标绿，积极词标红，未知词按中性橙。"""
+    return fmt_tone(reason, _SENTIMENT_REASON_TONES.get(reason, "neutral"))
+
+
+def _count_tone(value, good_high, good_line, bad_line):
+    """家数类数值三档判定：good_high 表示数值越大越好（如上涨家数）。"""
+    if good_high:
+        if value >= good_line:
+            return "positive"
+        if value <= bad_line:
+            return "negative"
+    else:
+        if value <= good_line:
+            return "positive"
+        if value >= bad_line:
+            return "negative"
+    return "neutral"
+
+
 def check_tdx_signals(rules, state, now, prices=None, changes=None):
     """回放 1 分钟 K 线，检测通达信分时买卖指标信号。
 
@@ -1618,12 +1680,34 @@ def run_market_sentiment(state, now):
         fired["level"] = level
 
         label = "红灯·恐慌" if level == "red" else "黄灯·转弱"
-        idx_txt = "、".join(f"{n} {c:+.2f}%" for n, _, c in index_changes)
-        msg = f"- {fmt_type('市场情绪' + label)} 主要指数：{idx_txt}；触发：{'、'.join(reasons)}"
+        label_tone = "negative" if level == "red" else "neutral"
+        idx_txt = "、".join(f"{n} {fmt_sentiment_pct(c)}" for n, _, c in index_changes)
+        reasons_txt = "、".join(fmt_sentiment_reason(r) for r in reasons)
+        msg = (f"- {fmt_tone('市场情绪' + label, label_tone)} "
+               f"{fmt_tone('主要指数：', 'neutral')}{idx_txt} "
+               f"{fmt_tone('；触发：', 'neutral')}{reasons_txt}")
         if breadth:
-            msg += (f"；全市场上涨 **{breadth['up']}** / 下跌 **{breadth['down']}**"
-                    f"（涨跌比 {breadth['ratio']:.2f}），"
-                    f"涨停 {breadth['limit_up']} / 跌停 **{breadth['limit_down']}**")
+            ratio = breadth["ratio"]
+            ratio_tone = "positive" if ratio >= 1.2 else ("negative" if ratio < 0.8 else "neutral")
+            up_tone = _count_tone(breadth["up"], True,
+                                  SENTIMENT_UP_WARN * 2, SENTIMENT_UP_RED)
+            down_tone = _count_tone(breadth["down"], False,
+                                    SENTIMENT_UP_RED, SENTIMENT_UP_WARN * 2)
+            lu_tone = _count_tone(breadth["limit_up"], True, 50, 10)
+            ld_tone = _count_tone(breadth["limit_down"], False, 10, SENTIMENT_LIMIT_DOWN_WARN)
+            msg += (
+                f"{fmt_tone('；全市场上涨', 'neutral')} "
+                f"{fmt_tone(str(breadth['up']), up_tone)} "
+                f"{fmt_tone('/ 下跌', 'neutral')} "
+                f"{fmt_tone(str(breadth['down']), down_tone)} "
+                f"{fmt_tone('（涨跌比', 'neutral')} "
+                f"{fmt_tone(f'{ratio:.2f}', ratio_tone)}"
+                f"{fmt_tone('），涨停', 'neutral')} "
+                f"{fmt_tone(str(breadth['limit_up']), lu_tone)} "
+                f"{fmt_tone('/ 跌停', 'neutral')} "
+                f"{fmt_tone(str(breadth['limit_down']), ld_tone)}"
+                f"{fmt_tone('）', 'neutral')}"
+            )
         return [msg], "腾讯指数/东财宽度"
     except Exception as e:
         log(f"市场情绪检查异常（不影响其它信号）：{type(e).__name__}: {e}")
