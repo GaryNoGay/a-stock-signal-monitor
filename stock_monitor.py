@@ -209,7 +209,9 @@ SECTOR_TYPE = env("SECTOR_TYPE", "industry")   # industry / concept
 SECTOR_TOP_N = _env_int("SECTOR_TOP_N", 3)     # 涨幅榜前三板块
 SECTOR_POOL = _env_int("SECTOR_POOL", 100)     # 只比较前 N 名，避免榜单尾部噪声
 SECTOR_JUMP = _env_int("SECTOR_JUMP", 20)      # 排名上升达到多少名算「快速上升」
-SECTOR_LEADER_N = _env_int("SECTOR_LEADER_N", 3)  # 板块前三/跃升展示涨幅前几只领涨个股及涨幅
+SECTOR_LEADER_N = _env_int("SECTOR_LEADER_N", 5)  # 板块前三/跃升展示领涨个股只数，默认5
+# 选股口径：score=四因子综合打分（默认）；pct=旧版只按当日涨幅排名
+SECTOR_LEADER_MODE = env("SECTOR_LEADER_MODE", "score")
 SECTOR_FORCE = env("SECTOR_FORCE") == "1"      # 强制推送一次前三（测试用）
 # 板块轮动检查间隔（分钟）：默认 5 = 每轮检查（cron 每 5 分钟一轮）。
 # 设 10 = 隔轮检查（频率减半），设 15 = 每 15 分钟；同一板块当天仍只提醒一次不会刷屏。
@@ -1103,7 +1105,7 @@ def fetch_sector_ranks():
 
 SECTOR_LEADERS_URL = ("https://push2.eastmoney.com/api/qt/clist/get"
                       "?pn=1&pz={n}&po=1&np=1&fltt=2&invt=2&fid=f3"
-                      "&fs=b:{code}&fields=f12,f14,f3,f2")
+                      "&fs=b:{code}&fields=f12,f14,f3,f2,f6,f8,f10,f20,f24,f15,f16,f17,f18")
 
 
 def _is_excluded_leader(code, name):
@@ -1121,15 +1123,83 @@ def _is_excluded_leader(code, name):
     return False
 
 
+def _leader_percentile(vals, v):
+    """v 在一组数值中的百分位（0~100），用于板块内横截面打分。"""
+    if len(vals) < 2:
+        return 50.0
+    return 100.0 * sum(1 for x in vals if x < v) / (len(vals) - 1)
+
+
+def _score_sector_leaders(cands):
+    """四因子打分：当日强度30% + 资金量能25% + 持续性25% + 换手封板20%。
+    全部用板块成分股榜一次请求里的字段算，不额外请求日K；返回带分数与标签的候选。
+    """
+    def arr(key, default=0.0):
+        return [c["_"].get(key) if c["_"].get(key) is not None else default for c in cands]
+
+    pcts = arr("f3")
+    amounts = arr("f6")
+    ratios = arr("f10")
+    chg60 = arr("f24")
+    pos = []
+    for c in cands:
+        d = c["_"]
+        hi, lo, p = _num(d.get("f15")), _num(d.get("f16")), _num(d.get("f2"))
+        pos.append(50.0 if not hi or not lo or hi <= lo or p is None
+                   else max(0.0, min(100.0, (p - lo) / (hi - lo) * 100)))
+
+    for i, c in enumerate(cands):
+        d = c["_"]
+        pct = _num(d.get("f3")) or 0.0
+        amount = _num(d.get("f6")) or 0.0
+        ratio = _num(d.get("f10")) or 0.0
+        turn = _num(d.get("f8")) or 0.0
+        mv = _num(d.get("f20")) or 0.0
+        c60 = _num(d.get("f24")) or 0.0
+        hi, op, p = _num(d.get("f15")), _num(d.get("f17")), _num(d.get("f2"))
+        # 换手质量：8% 附近最佳，过低买不到、过高偏博弈
+        turn_q = max(0.0, min(100.0, 100 - abs(turn - 8) * 8))
+        score = (0.30 * _leader_percentile(pcts, pct)
+                 + 0.25 * (0.7 * _leader_percentile(amounts, amount)
+                           + 0.3 * _leader_percentile(ratios, ratio))
+                 + 0.25 * _leader_percentile(chg60, c60)
+                 + 0.20 * (0.6 * pos[i] + 0.4 * turn_q))
+        if p is not None and hi and p >= hi * 0.999:
+            score += 3                     # 收在当日最高，承接强
+        if op is not None and hi and op < hi * 0.99:
+            score += 2                     # 非一字开盘，参与度高
+        else:
+            score -= 8                     # 一字板买不到
+        if c60 > 50:
+            score -= 12                    # 60日已翻倍级涨幅，过热
+        c["score"] = round(score, 1)
+        c["mv"] = mv
+    cands.sort(key=lambda c: c["score"], reverse=True)
+    out = []
+    for i, c in enumerate(cands[:SECTOR_LEADER_N]):
+        pct = _num(c["_"].get("f3")) or 0.0
+        if i == 0 and pct >= 3:
+            tag = "情绪龙头"
+        elif i == 1 and pct >= 5:
+            tag = "情绪龙头"
+        elif c["mv"] >= 2e10:
+            tag = "容量中军"
+        else:
+            tag = "弹性补涨"
+        out.append((c["name"], pct, c["code"], _num(c["_"].get("f2")),
+                    c["score"], tag))
+    return out
+
+
 def fetch_sector_leaders(code, n=None):
-    """查某板块内涨幅前 n 只个股（剔除科创/北证/ST），返回
-    [(名称, 涨幅%, 代码, 现价), ...]；失败返回空列表。
-    板块榜单接口的 f128 只给 1 只领涨股且无涨幅，故用板块成分股榜取前三；
-    先多取一批候选再过滤，避免剔完后不足 n 只。
+    """查某板块内前 n 只领涨个股（剔除科创/北证/ST/B股），返回
+    [(名称, 涨幅%, 代码, 现价, 评分, 标签), ...]；失败返回空列表。
+    SECTOR_LEADER_MODE=score（默认）按四因子综合分；pct 为旧版纯涨幅排名。
+    板块榜单 f128 只给 1 只领涨股且无涨幅，故用板块成分股榜；先多取候选再过滤。
     """
     n = n or SECTOR_LEADER_N
     try:
-        url = SECTOR_LEADERS_URL.format(code=code, n=max(30, n * 8))
+        url = SECTOR_LEADERS_URL.format(code=code, n=max(40, n * 10))
         raw = None
         for i in range(3):
             try:
@@ -1141,14 +1211,28 @@ def fetch_sector_leaders(code, n=None):
         if raw is None:
             return []
         diff = ((json.loads(raw.decode("utf-8", "ignore")).get("data") or {}).get("diff")) or []
-        out = []
+        cands = []
         for x in diff:
             name = str(x.get("f14") or "").strip()
             sc = str(x.get("f12") or "").strip()
             if not name or _is_excluded_leader(sc, name):
                 continue
-            out.append((name, _num(x.get("f3")), sc, _num(x.get("f2"))))
-        return out[:n]
+            if SECTOR_LEADER_MODE == "score":
+                # 流动性门槛：成交额≥1亿、市值50~2000亿、换手1%~20%
+                amount = _num(x.get("f6")) or 0.0
+                mv = _num(x.get("f20")) or 0.0
+                turn = _num(x.get("f8")) or 0.0
+                if amount < 1e8 or mv < 5e9 or mv > 2e11 or turn < 1 or turn > 20:
+                    continue
+            cands.append({"name": name, "code": sc, "_": x})
+            if len(cands) >= max(30, n * 8):
+                break
+        if not cands:
+            return []
+        if SECTOR_LEADER_MODE != "score":
+            return [(c["name"], _num(c["_"].get("f3")), c["code"],
+                     _num(c["_"].get("f2"))) for c in cands[:n]]
+        return _score_sector_leaders(cands)
     except Exception as e:
         log(f"板块领涨股抓取失败 {code}：{type(e).__name__}: {e}")
         return []
@@ -1169,14 +1253,23 @@ def _fmt_price(v):
 
 
 def _join_sector_leaders(leaders):
-    """领涨股统一展示：名称（代码）现价 x（+x%）。"""
-    return "、".join(
-        f"{fmt_stock(nm, sc)} 现价 **{_fmt_price(price)}**（{_fmt_pct(pct)}）"
-        for nm, pct, sc, price in leaders)
+    """领涨股展示：名称（代码）现价 x（+x%）｜评分 xx 标签。
+    兼容旧版四元组（无评分/标签），避免测试和降级路径报错。"""
+    parts = []
+    for item in leaders:
+        nm, pct, sc, price = item[:4]
+        score, tag = (item[4], item[5]) if len(item) >= 6 else (None, "")
+        txt = f"{fmt_stock(nm, sc)} 现价 **{_fmt_price(price)}**（{_fmt_pct(pct)}）"
+        if score is not None:
+            txt += f" 评分 **{score:.1f}**"
+        if tag:
+            txt += f"｜{tag}"
+        parts.append(txt)
+    return "、".join(parts)
 
 
 def _fmt_sector_leaders(code, fallback_leader="", cache=None):
-    """取板块领涨前三（已剔除科创/北证/ST）；失败时回退榜单自带的
+    """取板块领涨前 N（默认5，已剔除科创/北证/ST/B股）；失败时回退榜单自带的
     f128 领涨股名，并同样挡掉 ST/退市。返回可直接拼进消息的文本。"""
     leaders = None
     if cache is not None and code in cache:

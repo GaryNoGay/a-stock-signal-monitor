@@ -1,0 +1,24 @@
+name: 板块龙头选股口径回测（手动触发）
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: leader-backtest
+  cancel-in-progress: true
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 运行回测
+        run: python backtest_leaders.py

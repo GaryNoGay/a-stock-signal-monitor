@@ -187,6 +187,7 @@ jobs:
           SECTOR_POOL: ${{ secrets.SECTOR_POOL }}
           SECTOR_JUMP: ${{ secrets.SECTOR_JUMP }}
           SECTOR_LEADER_N: ${{ secrets.SECTOR_LEADER_N }}
+          SECTOR_LEADER_MODE: ${{ secrets.SECTOR_LEADER_MODE }}
           SECTOR_FORCE: ${{ github.event.inputs.sector_force == 'true' && '1' || '' }}
           # 选填：板块轮动检查间隔（分钟，默认5=每轮检查；10=频率减半）
           SECTOR_ALERT_MINUTES: ${{ secrets.SECTOR_ALERT_MINUTES }}
