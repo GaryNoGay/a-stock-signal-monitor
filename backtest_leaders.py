@@ -98,28 +98,33 @@ def pick(feats, mode):
         return [c["code"] for c in cands[:5]]
     if mode == "score":
         return [x[2] for x in sm._score_sector_leaders(cands)]
-    # layered：情绪龙头2 + 容量中军2 + 弹性补涨1
+    if mode == "revert":
+        # 对照：强势股回调低吸（当日下跌但60日仍强、成交额居前）
+        pool = [c for c in cands if c["_"]["f24"] > 0 and c["_"]["f3"] < 0]
+        pool.sort(key=lambda c: (c["_"]["f3"], -c["_"]["f6"]))
+        return [c["code"] for c in pool[:5]]
+    # layered：情绪龙头2 + 容量中军2 + 弹性补涨1；从全部合格票里分类挑，
+    # 而不是只在综合分前5里贴标签（否则与 score 完全等价）。
     ranked = sm._score_sector_leaders(cands)
-    picked, used = [], set()
-    for tag, limit, extra in (("情绪龙头", 2, lambda d: d["f3"] >= 3),
-                              ("容量中军", 2, lambda d: d["f20"] >= 2e10),
-                              ("弹性补涨", 1, lambda d: d["f24"] < 30)):
-        for item in ranked:
-            code = item[2]
-            if code in used or len([x for x in picked if x[0] == tag]) >= limit:
-                continue
-            d = feats[code]
-            if not extra(d):
-                continue
-            picked.append((tag, code))
-            used.add(code)
+    used = set()
+    leader = [x[2] for x in ranked if x[5] == "情绪龙头"][:2]
+    used.update(leader)
+    rest = [c for c in cands if c["code"] not in used]
+    mid = sorted([c for c in rest if c["_"]["f20"] >= 2e10],
+                 key=lambda c: c["_"]["f20"] + c["_"]["f6"] / 1e7, reverse=True)[:2]
+    used.update(c["code"] for c in mid)
+    rest = [c for c in rest if c["code"] not in used]
+    bounce = sorted([c for c in rest if c["_"]["f24"] < 30],
+                    key=lambda c: c["_"]["f24"])[:1]
+    used.update(c["code"] for c in bounce)
+    out = leader + [c["code"] for c in mid] + [c["code"] for c in bounce]
     for item in ranked:
-        if len(picked) >= 5:
+        if len(out) >= 5:
             break
         if item[2] not in used:
-            picked.append(("补充", item[2]))
+            out.append(item[2])
             used.add(item[2])
-    return [code for _, code in picked[:5]]
+    return out[:5]
 
 
 def run():
@@ -180,7 +185,7 @@ def run():
                 print(f"  {sec_name} 样本日 {day}：合格候选 "
                       f"{sum(1 for d in feats.values() if eligible(d))}/{len(feats)}", flush=True)
             bench = sum(fwd[c] for c in feats) / len(feats)
-            for mode in ("pct", "score", "layered"):
+            for mode in ("pct", "score", "layered", "revert"):
                 codes = pick(feats, mode)
                 if len(codes) < 5:
                     continue
