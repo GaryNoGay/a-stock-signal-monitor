@@ -89,8 +89,8 @@ def eligible(d):
 
 
 def pick(feats, mode):
-    cands = [{"name": n, "code": c, "_": d}
-             for c, n, d in feats.items() if eligible(d)]
+    cands = [{"name": c, "code": c, "_": d}
+             for c, d in feats.items() if eligible(d)]
     if len(cands) < 5:
         return []
     if mode == "pct":
