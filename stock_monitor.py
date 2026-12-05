@@ -74,6 +74,14 @@
   SENTIMENT_LIMIT_DOWN_WARN/RED 选填 跌停家数黄/红灯阈值，默认 20 / 50
   SENTIMENT_BREADTH_TTL 选填 全市场宽度缓存分钟数，默认 10（东财 60 页并发较重）
   SENTIMENT_ALERT_MINUTES 选填 情绪检查间隔分钟，默认 5（每轮）
+  MOVE_ENABLED       选填  设为 0 关闭「个股5分钟急涨急跌」（默认开启，只对监控标的）
+  MOVE_PCT           选填  5分钟涨跌触发阈值%，默认 2.0（绝对值）
+  MOVE_LOOKBACK      选填  急涨急跌回看分钟数，默认 5
+  VOLUME_ENABLED     选填  设为 0 关闭「个股放量异动」（默认开启，只对监控标的）
+  VOL_RATIO_MIN      选填  放量触发的量比下限，默认 2.5（来自腾讯行情快照，零新增请求）
+  VOL_LOW_POS/VOL_HIGH_POS 选填 当日价格分位低/高位分界，默认 0.3 / 0.7
+                           低位放量标红（关注吸筹）、高位放量标绿（警惕出货）
+  MOVE_FORCE         选填  设为 1 时忽略当天去重立即检查（仅调试用）
   STATE_FILE         选填  去重状态文件路径，默认 state.json
   FORCE_RUN          选填  设为 1 时忽略交易时段判断（本地调试用）
 
@@ -274,6 +282,19 @@ SENTIMENT_LIMIT_DOWN_RED = _env_int("SENTIMENT_LIMIT_DOWN_RED", 50)
 SENTIMENT_BREADTH_TTL = _env_int("SENTIMENT_BREADTH_TTL", 10)
 SENTIMENT_ALERT_MINUTES = _env_int("SENTIMENT_ALERT_MINUTES", 5)
 
+# ── 个股盘中异动（2026-12-05 新增）：急涨急跌 + 放量异动 ────────
+# 只针对 STOCK_RULES 里正在监控的标的，复用已有分钟K线与腾讯行情快照，零新增请求。
+# 两项各自独立开关；当天同股同方向/同位置档只推一次，避免刷屏。
+# 与板块领涨股同一套过滤口径：剔除科创688/689、北证、B股、ST/退。
+MOVE_ENABLED = env("MOVE_ENABLED", "1") != "0"          # 5分钟急涨急跌总开关
+MOVE_PCT = abs(_env_float("MOVE_PCT", 2.0))              # 5分钟涨跌超该百分比触发
+MOVE_LOOKBACK = _env_int("MOVE_LOOKBACK", 5)             # 急涨急跌回看分钟数
+VOLUME_ENABLED = env("VOLUME_ENABLED", "1") != "0"      # 放量异动总开关
+VOL_RATIO_MIN = _env_float("VOL_RATIO_MIN", 2.5)         # 腾讯量比字段达到该值触发
+VOL_LOW_POS = _env_float("VOL_LOW_POS", 0.3)             # 当日价格分位≤此为「低位放量」
+VOL_HIGH_POS = _env_float("VOL_HIGH_POS", 0.7)          # 当日价格分位≥此为「高位放量」
+MOVE_FORCE = env("MOVE_FORCE") == "1"                    # 强制检查一次（调试用，忽略当天时段）
+
 # 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
 # 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
 SIGNAL_ENABLED = env("SIGNAL_ENABLED", "1") != "0"
@@ -379,6 +400,8 @@ def _http_get(url, timeout=8, extra_headers=None):
 
 # 行情快照里的当日涨跌幅：抓价格时顺手记下来，供买卖提示展示，避免额外请求
 SNAPSHOT_CHANGES = {}
+# 行情快照里的量比（腾讯字段49）：供「放量异动」复用，同样零新增请求
+SNAPSHOT_VOL_RATIOS = {}
 
 
 def price_tencent(codes):
@@ -409,6 +432,11 @@ def price_tencent(codes):
                     chg = (p / prev - 1) * 100 if prev and prev > 0 else None
                 if chg is not None:
                     SNAPSHOT_CHANGES[code] = chg
+                # 量比字段49：放量异动复用，抓价时顺带解析，不多发请求
+                if len(fields) > 49:
+                    vr = _num(fields[49])
+                    if vr is not None:
+                        SNAPSHOT_VOL_RATIOS[code] = vr
     return out
 
 
@@ -442,8 +470,9 @@ def price_sina(codes):
 
 
 def fetch_prices(codes):
-    """依次尝试主源和兜底源，返回 ({code: price}, 源名称)；涨幅缓存在 SNAPSHOT_CHANGES"""
+    """依次尝试主源和兜底源，返回 ({code: price}, 源名称)；涨幅/量比缓存在 SNAPSHOT_CHANGES / SNAPSHOT_VOL_RATIOS"""
     SNAPSHOT_CHANGES.clear()
+    SNAPSHOT_VOL_RATIOS.clear()
     for fn, label in ((price_tencent, "腾讯"), (price_sina, "新浪")):
         try:
             got = fn(codes)
@@ -682,8 +711,11 @@ def _count_tone(value, good_high, good_line, bad_line):
     return "neutral"
 
 
-def check_tdx_signals(rules, state, now, prices=None, changes=None):
+def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=None):
     """回放 1 分钟 K 线，检测通达信分时买卖指标信号。
+
+    bars_out 传入 dict 时，会把每只标的已抓的分钟线回填，供「盘中异动」复用，
+    避免为急涨急跌/放量再发一次请求（零新增请求）。
 
     返回 (hits 文本列表, 待提交的游标 dict, 数据源名)。
     游标不直接写进 state：只有本轮钉钉推送成功（或本轮无待发消息）时，
@@ -752,6 +784,8 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None):
             continue
 
         sources.append(source)
+        if bars_out is not None:
+            bars_out[code] = rows   # 回传给盘中异动模块复用，零新增请求
         log(f"{r['name']}({code})：{source}，共 {len(rows)} 根分钟线，"
             f"末根 {rows[-1]['hhmm']} 趋势线 {rows[-1]['trend']:.1f}｜"
             f"现价 {rows[-1]['close']:.3f}｜中线1 {rows[-1]['mid']:.3f}")
@@ -826,6 +860,104 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None):
                 + f"｜现价 **{price:.3f}**（{chg_txt}）{tail}"
             )
     return hits, pending, "/".join(dict.fromkeys(sources))
+
+
+# SECTION: 个股盘中异动（急涨急跌 + 放量异动）
+def check_intraday_moves(rules, state, now, prices, bars_cache=None, changes=None):
+    """监控标的的 5 分钟急涨急跌与放量异动，复用分时信号已抓的分钟K线，零新增请求。
+
+    - 急涨急跌：最后一根 close 相对 LOOKBACK 根前的涨跌超过 MOVE_PCT。
+    - 放量异动：腾讯快照量比 ≥ VOL_RATIO_MIN，按当日价格分位区分低/中/高位。
+    两者都套用板块领涨股同一套过滤（科创688/689、北证、B股、ST/退），
+    当天按「数据日期 + 方向/档位」去重，同股同类只推一次。
+    返回 (消息行列表, 数据源标签)。异常吞掉，不影响价格/信号主线。
+    """
+    if not MOVE_ENABLED and not VOLUME_ENABLED:
+        return [], ""
+    fired = state["fired"]
+    hits = []
+    sources = []
+    changes = changes if changes is not None else SNAPSHOT_CHANGES
+
+    for r in rules:
+        code = r["code"]
+        name = r["name"]
+        # 统一过滤口径：科创板/北证/B股/ST/退不参与（与板块领涨股一致）
+        plain = str(code)[2:] if str(code)[:2].lower() in ("sh", "sz", "bj") else str(code)
+        if _is_excluded_leader(plain, name):
+            continue
+
+        price = (prices or {}).get(code)
+        chg = changes.get(code)
+        chg_txt = f"{chg:+.2f}%" if chg is not None else "--"
+
+        # 复用 check_tdx_signals 已抓的分钟线；缺数据时自行抓一次（SIGNAL_ENABLED=0 的降级路径）
+        rows = (bars_cache or {}).get(code)
+        if not rows:
+            try:
+                rows, src = tdx_signal.scan(code)
+                if src and src != "无":
+                    sources.append(src)
+            except Exception as e:
+                log(f"{name}({code}) 异动检查分钟线获取失败：{type(e).__name__}: {e}")
+                rows = []
+        if not rows:
+            continue
+        # 只在同一交易日内比较，避免隔夜跳空误判
+        data_date = rows[-1].get("date") or ""
+        today_rows = [x for x in rows if x.get("date") == data_date]
+        if len(today_rows) < 2:
+            continue
+
+        # ── 5 分钟急涨急跌 ──────────────────────────────
+        if MOVE_ENABLED and len(today_rows) > MOVE_LOOKBACK:
+            cur = price if price is not None else today_rows[-1]["close"]
+            prev = today_rows[-1 - MOVE_LOOKBACK]["close"]
+            if prev > 0:
+                pct = (cur / prev - 1) * 100
+                if abs(pct) >= MOVE_PCT:
+                    direction = "up" if pct > 0 else "down"
+                    key = f"{code}|move|{direction}|{data_date}"
+                    if key in fired and not MOVE_FORCE:
+                        log(f"  -> {name} {direction} 急{'涨' if pct>0 else '跌'}（今日已提醒，跳过）")
+                    else:
+                        fired[key] = f"{now:%H:%M:%S}"
+                        label = "5分钟急涨" if pct > 0 else "5分钟急跌"
+                        tone = "positive" if pct > 0 else "negative"
+                        hits.append(
+                            f"- {fmt_stock(name, code)} {fmt_type(label)} "
+                            f"{fmt_tone(f'{pct:+.2f}%', tone)}（近 {MOVE_LOOKBACK} 分钟 "
+                            f"{prev:.3f} → {cur:.3f}）｜现价 **{cur:.3f}**（{chg_txt}）"
+                        )
+                        log(f"  -> 触发：{name} {label} {pct:+.2f}%")
+
+        # ── 放量异动（腾讯快照量比，零新增请求）──────────
+        if VOLUME_ENABLED:
+            vr = (SNAPSHOT_VOL_RATIOS or {}).get(code)
+            if vr is not None and vr >= VOL_RATIO_MIN:
+                closes = [x["close"] for x in today_rows]
+                hi, lo = max(closes), min(closes)
+                cur = price if price is not None else closes[-1]
+                pos = (cur - lo) / (hi - lo) if hi > lo else 0.5
+                if pos <= VOL_LOW_POS:
+                    band, label, tone = "low", "低位放量", "positive"
+                elif pos >= VOL_HIGH_POS:
+                    band, label, tone = "high", "高位放量", "negative"
+                else:
+                    band, label, tone = "mid", "放量异动", "neutral"
+                key = f"{code}|vol|{band}|{data_date}"
+                if key in fired and not MOVE_FORCE:
+                    log(f"  -> {name} {label}（今日已提醒，跳过）")
+                else:
+                    fired[key] = f"{now:%H:%M:%S}"
+                    hits.append(
+                        f"- {fmt_stock(name, code)} {fmt_type('放量异动')} "
+                        f"{fmt_tone(label, tone)}｜量比 **{vr:.2f}**（≥{VOL_RATIO_MIN}），"
+                        f"现价 **{cur:.3f}**（{chg_txt}），处当日价格区间 {pos * 100:.0f}%"
+                    )
+                    log(f"  -> 触发：{name} {label} 量比{vr:.2f} 分位{pos * 100:.0f}%")
+
+    return hits, "/".join(dict.fromkeys(sources))
 
 
 # SECTION: 全市场选股（日线突破+回踩）
@@ -1953,14 +2085,24 @@ def main():
     # 分时买卖指标信号（与价格阈值并行；异常不能影响价格监控这条主线）
     pending_cursors = {}
     sig_source = ""
+    bars_cache = {}   # 分时信号已抓的分钟线，回传给盘中异动复用，零新增请求
     try:
         sig_hits, pending_cursors, sig_source = check_tdx_signals(
-            rules, state, now, prices, SNAPSHOT_CHANGES)
+            rules, state, now, prices, SNAPSHOT_CHANGES, bars_out=bars_cache)
         hits.extend(sig_hits)
     except Exception as e:
         log(f"分时信号检查异常（价格阈值不受影响）：{type(e).__name__}: {e}")
         pending_cursors = {}
         state["fired"] = fired_before  # 避免留下「已标记却没推送」的半个状态
+
+    # 个股盘中异动：5分钟急涨急跌 + 放量异动（复用上面的分钟线与行情快照）
+    move_source = ""
+    try:
+        move_hits, move_source = check_intraday_moves(
+            rules, state, now, prices, bars_cache=bars_cache, changes=SNAPSHOT_CHANGES)
+        hits.extend(move_hits)
+    except Exception as e:
+        log(f"盘中异动检查异常（不影响其它信号）：{type(e).__name__}: {e}")
 
     # 全市场选股（仅 14:30 那轮；结果并入同一条钉钉消息）
     picker_source = ""
@@ -2040,6 +2182,8 @@ def main():
 
     # 多条触发合并成一条消息发送：既省钉钉每月额度，也避开 20 条/分钟限流
     src_label = source + (f"＋{sig_source}" if sig_source else "")
+    if move_source:
+        src_label += f"＋{move_source}"
     if level_source:
         src_label += f"＋{level_source}"
     if picker_source:

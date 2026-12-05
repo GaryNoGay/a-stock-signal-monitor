@@ -208,6 +208,15 @@ jobs:
           SENTIMENT_LIMIT_DOWN_RED: ${{ secrets.SENTIMENT_LIMIT_DOWN_RED }}
           SENTIMENT_BREADTH_TTL: ${{ secrets.SENTIMENT_BREADTH_TTL }}
           SENTIMENT_ALERT_MINUTES: ${{ secrets.SENTIMENT_ALERT_MINUTES }}
+          # 个股盘中异动：5分钟急涨急跌 + 放量异动（默认开启，各自可关）
+          MOVE_ENABLED: ${{ secrets.MOVE_ENABLED }}
+          MOVE_PCT: ${{ secrets.MOVE_PCT }}
+          MOVE_LOOKBACK: ${{ secrets.MOVE_LOOKBACK }}
+          VOLUME_ENABLED: ${{ secrets.VOLUME_ENABLED }}
+          VOL_RATIO_MIN: ${{ secrets.VOL_RATIO_MIN }}
+          VOL_LOW_POS: ${{ secrets.VOL_LOW_POS }}
+          VOL_HIGH_POS: ${{ secrets.VOL_HIGH_POS }}
+          MOVE_FORCE: ${{ secrets.MOVE_FORCE }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
         run: python3 stock_monitor.py
