@@ -65,6 +65,15 @@
   HOT_ENABLED        选填  设为 0 关闭同花顺热榜监控，默认开启
   HOT_TOP_N          选填  热榜前 N 名算「新面孔」，默认 10
   HOT_TYPE           选填  热榜类型 hour(小时榜)/day(日榜)，默认 hour
+  MARKET_SENTIMENT_ENABLED 选填 设为 0 关闭市场情绪监控（默认开启）
+  SENTIMENT_INDEX_CODES 选填 监控的指数代码，默认 sh000001,sz399001,sz399006,sh000688
+  SENTIMENT_INDEX_WARN/RED 选填 指数当日跌幅黄/红灯阈值%，默认 -2.0 / -3.0
+  SENTIMENT_FAST_DROP 选填 5 分钟急跌阈值%，默认 -0.8
+  SENTIMENT_UP_WARN/RED 选填 上涨家数黄灯/冰点阈值，默认 1500 / 800
+  SENTIMENT_RATIO_WARN/RED 选填 涨跌家数比黄灯/冰点阈值，默认 0.5 / 0.25
+  SENTIMENT_LIMIT_DOWN_WARN/RED 选填 跌停家数黄/红灯阈值，默认 20 / 50
+  SENTIMENT_BREADTH_TTL 选填 全市场宽度缓存分钟数，默认 10（东财 60 页并发较重）
+  SENTIMENT_ALERT_MINUTES 选填 情绪检查间隔分钟，默认 5（每轮）
   STATE_FILE         选填  去重状态文件路径，默认 state.json
   FORCE_RUN          选填  设为 1 时忽略交易时段判断（本地调试用）
 
@@ -84,9 +93,19 @@
   「首次进入」判定：本轮在前N 且 上一轮记录里不在前N → 算新冲进；首次运行会把当前
   前N 记为基线、不提醒（避免一上来刷屏）。热点切换时能实时看到新冒头的票。
   异常吞掉不影响价格/分时主线；HOT_ENABLED=0 可关闭。
+
+市场情绪监控（2026-12-05 新增，默认开启）：
+  指数急跌 + 市场宽度双确认，避免只看指数被权重股误导（如 2024-02-05 上证仅跌
+  1.02%，但两市 1300 家跌停）。指数用腾讯行情（与个股行情同源、零新增请求），
+  宽度用东财全市场列表统计上涨/下跌/涨跌停家数（TTL 缓存 10 分钟，减轻限流）。
+  黄灯：任一指数跌超 SENTIMENT_INDEX_WARN 或 5 分钟急跌或宽度转弱；
+  红灯：指数跌超 SENTIMENT_INDEX_RED 且宽度同步恶化，或宽度本身进入极端冰点。
+  同一级别当天只推一次，升级（黄→红）可再推一次，不刷屏。
+  阈值来自公开复盘框架的经验值、非官方标准，均可按自己判断用 Secret 覆盖。
 """
 
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -221,6 +240,39 @@ SECTOR_ALERT_MINUTES = _env_int("SECTOR_ALERT_MINUTES", 5)
 # cron 仍每 5 分钟触发，热榜隔轮运行；价格阈值、分时信号、板块轮动不受影响。
 # 设 5 = 恢复每轮检查，设 0 = 每轮检查，设 15 = 每 15 分钟。
 AUX_ALERT_MINUTES = _env_int("AUX_ALERT_MINUTES", 10)
+
+
+def _env_float(name, default):
+    """读取浮点型环境变量，非法值回退默认值（GitHub 未配 Secret 注入空串）"""
+    try:
+        return float(env(name, str(default)))
+    except (ValueError, TypeError):
+        return default
+
+
+# ── 市场情绪监控（2026-12-05 新增）──────────────────────────────
+# 指数急跌 + 市场宽度双确认，分黄灯/红灯两级，避免单一指标误报。
+# 默认开启，设 MARKET_SENTIMENT_ENABLED=0 关闭；所有阈值都能用 Secret 覆盖。
+MARKET_SENTIMENT_ENABLED = env("MARKET_SENTIMENT_ENABLED", "1") != "0"
+MARKET_SENTIMENT_FORCE = env("MARKET_SENTIMENT_FORCE") == "1"
+# 监控的指数（腾讯行情一次请求批量拿涨跌幅，和现有行情同源）
+SENTIMENT_INDEX_CODES = env("SENTIMENT_INDEX_CODES", "sh000001,sz399001,sz399006,sh000688")
+# 当日跌幅阈值（负数）：任一指数达到即算该级触发
+SENTIMENT_INDEX_WARN = _env_float("SENTIMENT_INDEX_WARN", -2.0)
+SENTIMENT_INDEX_RED = _env_float("SENTIMENT_INDEX_RED", -3.0)
+# 5 分钟急跌阈值：与上一轮相比指数跌幅达到该值（负数）
+SENTIMENT_FAST_DROP = _env_float("SENTIMENT_FAST_DROP", -0.8)
+# 市场宽度：上涨家数 / 涨跌家数比（上涨÷下跌）的黄灯、冰点阈值
+SENTIMENT_UP_WARN = _env_int("SENTIMENT_UP_WARN", 1500)
+SENTIMENT_UP_RED = _env_int("SENTIMENT_UP_RED", 800)
+SENTIMENT_RATIO_WARN = _env_float("SENTIMENT_RATIO_WARN", 0.5)
+SENTIMENT_RATIO_RED = _env_float("SENTIMENT_RATIO_RED", 0.25)
+# 跌停家数：>20 恐慌扩散、>50 恐慌（公开复盘框架经验值，非官方标准）
+SENTIMENT_LIMIT_DOWN_WARN = _env_int("SENTIMENT_LIMIT_DOWN_WARN", 20)
+SENTIMENT_LIMIT_DOWN_RED = _env_int("SENTIMENT_LIMIT_DOWN_RED", 50)
+# 全市场宽度缓存分钟数：东财 60 页并发较重，指数每轮查、宽度隔 N 分钟查一次
+SENTIMENT_BREADTH_TTL = _env_int("SENTIMENT_BREADTH_TTL", 10)
+SENTIMENT_ALERT_MINUTES = _env_int("SENTIMENT_ALERT_MINUTES", 5)
 
 # 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
 # 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
@@ -456,10 +508,14 @@ def load_state():
             "sector_prev": {},  # 板块排名快照跨日作废，否则隔夜比较会产生假跃升
             "sector_top": [],   # 上次已提醒过的涨幅前三组合
             "hot_rank_prev": {},   # 人气排名快照跨日作废，避免隔夜假跃升
+            "sentiment_fired": {},         # 市场情绪当天已推等级（跨日作废）
+            "sentiment_index_hist": {},    # 指数上一轮点位（算 5 分钟急跌，跨日作废）
+            "sentiment_breadth_cache": {}, # 全市场宽度 TTL 缓存（跨日作废）
         }
     state.setdefault("date", today)
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
-                "sig_levels", "sector_prev", "hot_rank_prev"):
+                "sig_levels", "sector_prev", "hot_rank_prev", "sentiment_fired",
+                "sentiment_index_hist", "sentiment_breadth_cache"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
     for key in ("hot_prev", "sector_top"):
@@ -1377,6 +1433,203 @@ def run_sector(state, now):
     return lines, f"东方财富{label}轮动", new_prev, top_codes
 
 
+# ── 市场情绪监控：指数急跌 + 市场宽度双确认（黄灯/红灯两级）──────
+def fetch_index_changes(codes=None):
+    """腾讯行情一次请求批量取指数点位和涨跌幅，返回 [(名称, 点位, 涨跌幅%), ...]。
+    与 fetch_prices 同源，指数代码 sh000001/sz399001/sz399006/sh000688 已实测可用。
+    """
+    raw_codes = codes or SENTIMENT_INDEX_CODES
+    codes = [c.strip() for c in raw_codes.split(",") if c.strip()]
+    if not codes:
+        return []
+    raw = _http_get("https://qt.gtimg.cn/q=" + ",".join(codes), timeout=10)
+    out = []
+    for chunk in raw.decode("gbk", "ignore").split(";"):
+        if "=" not in chunk:
+            continue
+        _, _, val = chunk.strip().partition("=")
+        f = val.strip().strip('"').split("~")
+        if len(f) <= 32:
+            continue
+        name = f[1].strip()
+        point = _num(f[3])
+        chg = _num(f[32])
+        if chg is None and point:
+            prev = _num(f[4])
+            if prev:
+                chg = (point / prev - 1) * 100
+        if name and point and chg is not None:
+            out.append((name, point, chg))
+    return out
+
+
+def _limit_threshold(code, name):
+    """按板块判断涨跌停幅度：主板10%、创业/科创20%、北证30%、ST 5%（经验口径）"""
+    plain = code[2:] if code[:2].isalpha() else code
+    if "ST" in name.upper() or "退" in name:
+        return 5.0
+    if plain.startswith(("30", "688", "689")):
+        return 20.0
+    if plain.startswith(("4", "8", "92")):
+        return 30.0
+    return 10.0
+
+
+def _breadth_page(pn):
+    """东财全市场列表一页（带退避重试），字段 f12 代码 / f14 名称 / f3 涨跌幅"""
+    url = ("https://push2.eastmoney.com/api/qt/clist/get"
+           f"?pn={pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f12"
+           "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+           "&fields=f12,f14,f3")
+    for i in range(3):
+        try:
+            raw = _http_get(url, timeout=12,
+                            extra_headers={"Referer": "https://quote.eastmoney.com/"})
+            d = json.loads(raw.decode("utf-8", "ignore"))
+            return (d.get("data") or {}).get("diff") or []
+        except Exception:
+            if i < 2:
+                time.sleep(0.6 * (2 ** i))
+    return []
+
+
+def fetch_market_breadth():
+    """全市场涨跌家数、涨跌停家数，返回统计 dict；限流/样本不足返回 None。"""
+    up = down = flat = limit_up = limit_down = 0
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futures = [ex.submit(_breadth_page, pn) for pn in range(1, 61)]
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    diff = fut.result()
+                except Exception:
+                    continue
+                for x in diff:
+                    pct = _num(x.get("f3"))
+                    if pct is None:
+                        continue
+                    if pct > 0:
+                        up += 1
+                    elif pct < 0:
+                        down += 1
+                    else:
+                        flat += 1
+                    th = _limit_threshold(str(x.get("f12") or ""), str(x.get("f14") or ""))
+                    if pct >= th - 0.2:
+                        limit_up += 1
+                    elif pct <= -(th - 0.2):
+                        limit_down += 1
+    except Exception as e:
+        log(f"市场宽度抓取异常：{type(e).__name__}: {e}")
+        return None
+    total = up + down + flat
+    if total < 2000:
+        log(f"市场宽度样本仅 {total} 只，疑似限流，本轮跳过宽度判定")
+        return None
+    return {"up": up, "down": down, "flat": flat, "total": total,
+            "limit_up": limit_up, "limit_down": limit_down,
+            "ratio": (up / down) if down else 0.0}
+
+
+def judge_market_sentiment(index_changes, breadth, fast_drops=None):
+    """纯函数：返回 (级别, 触发原因列表)。级别 '' / 'yellow' / 'red'。
+    红灯须双确认——指数重挫同时宽度恶化，或宽度本身进入极端冰点，避免单指标误报。
+    """
+    reasons_y, reasons_r = [], []
+    worst = min((x[2] for x in index_changes), default=0.0)
+    if worst <= SENTIMENT_INDEX_WARN:
+        reasons_y.append("指数跌幅")
+    if any(d <= SENTIMENT_FAST_DROP for d in (fast_drops or [])):
+        reasons_y.append("5分钟急跌")
+    breadth_yellow = 0
+    if breadth:
+        if breadth["up"] < SENTIMENT_UP_WARN:
+            reasons_y.append("上涨家数偏少")
+            breadth_yellow += 1
+        if breadth["ratio"] < SENTIMENT_RATIO_WARN:
+            reasons_y.append("涨跌比转弱")
+            breadth_yellow += 1
+        if breadth["limit_down"] > SENTIMENT_LIMIT_DOWN_WARN:
+            reasons_y.append("跌停扩散")
+            breadth_yellow += 1
+        if breadth["up"] < SENTIMENT_UP_RED or breadth["ratio"] < SENTIMENT_RATIO_RED:
+            reasons_r.append("宽度冰点")
+        if breadth["limit_down"] > SENTIMENT_LIMIT_DOWN_RED:
+            reasons_r.append("跌停潮")
+    index_red = worst <= SENTIMENT_INDEX_RED
+    if ((index_red and (reasons_r or breadth_yellow >= 2 or breadth is None))
+            or (breadth is not None and len(reasons_r) >= 2)):
+        return "red", (reasons_r or ["指数重挫且宽度恶化"])
+    if reasons_y:
+        return "yellow", reasons_y
+    return "", []
+
+
+def run_market_sentiment(state, now):
+    """市场情绪主流程：抓指数 + 宽度（带 TTL 缓存）、判定分级、按日去重。
+    直接更新 state 的三个字段，异常吞掉不影响价格/分时主线。
+    """
+    if not MARKET_SENTIMENT_ENABLED and not MARKET_SENTIMENT_FORCE:
+        return [], ""
+    try:
+        index_changes = fetch_index_changes()
+        if not index_changes:
+            log("市场情绪：指数行情未取到，本轮跳过")
+            return [], ""
+        # 5 分钟急跌：与同日上一轮点位比较（跨日由 load_state 清空）
+        today = now.strftime("%Y-%m-%d")
+        prev = state.get("sentiment_index_hist") or {}
+        drops = []
+        for name, point, _ in index_changes:
+            old = prev.get(name)
+            if isinstance(old, (int, float)) and old > 0 and point > 0:
+                drops.append((point / old - 1) * 100)
+        new_hist = {name: point for name, point, _ in index_changes}
+
+        # 全市场宽度较重，TTL 分钟内复用缓存；但指数触及红灯阈值时强制刷新，
+        # 避免暴跌已经发生却还拿 10 分钟前的宽度做「双确认」，把红灯误压成黄灯。
+        cache = state.get("sentiment_breadth_cache") or {}
+        breadth = None
+        ts = cache.get("ts")
+        index_red = any(c <= SENTIMENT_INDEX_RED for _, _, c in index_changes)
+        if (not index_red and not MARKET_SENTIMENT_FORCE
+                and isinstance(ts, (int, float))
+                and time.time() - ts <= SENTIMENT_BREADTH_TTL * 60):
+            breadth = cache.get("data")
+        if breadth is None:
+            breadth = fetch_market_breadth()
+            if breadth:
+                cache = {"ts": time.time(), "data": breadth}
+
+        level, reasons = judge_market_sentiment(index_changes, breadth, drops)
+        fired = state.get("sentiment_fired") or {}
+        if fired.get("date") != today:
+            fired = {"date": today, "level": ""}
+        rank = {"": 0, "yellow": 1, "red": 2}
+        log(f"市场情绪：{'、'.join(f'{n} {c:+.2f}%' for n, _, c in index_changes)}"
+            + (f"；上涨 {breadth['up']}/下跌 {breadth['down']}，跌停 {breadth['limit_down']}"
+               if breadth else "；宽度不可用")
+            + f"；判定 {level or '正常'}（{','.join(reasons) if reasons else '无'}）")
+        state["sentiment_index_hist"] = new_hist
+        state["sentiment_breadth_cache"] = cache
+        state["sentiment_fired"] = fired
+        if not level or rank[level] <= rank.get(fired.get("level", ""), 0):
+            return [], "腾讯指数/东财宽度"
+        fired["level"] = level
+
+        label = "红灯·恐慌" if level == "red" else "黄灯·转弱"
+        idx_txt = "、".join(f"{n} {c:+.2f}%" for n, _, c in index_changes)
+        msg = f"- {fmt_type('市场情绪' + label)} 主要指数：{idx_txt}；触发：{'、'.join(reasons)}"
+        if breadth:
+            msg += (f"；全市场上涨 **{breadth['up']}** / 下跌 **{breadth['down']}**"
+                    f"（涨跌比 {breadth['ratio']:.2f}），"
+                    f"涨停 {breadth['limit_up']} / 跌停 **{breadth['limit_down']}**")
+        return [msg], "腾讯指数/东财宽度"
+    except Exception as e:
+        log(f"市场情绪检查异常（不影响其它信号）：{type(e).__name__}: {e}")
+        return [], ""
+
+
 def run_auction(now, state):
     """早盘集合竞价选股：仅在 AUCTION_TIME 附近 ±3 分钟那轮执行，每天一次。
 
@@ -1559,6 +1812,7 @@ def main():
 
     fired = state["fired"]
     fired_before = dict(fired)  # 快照：推送失败时回滚，保证下一轮能重试
+    sentiment_fired_before = dict(state.get("sentiment_fired") or {})
     hits = []
 
     # 压力/支撑位（仅 14:45 那轮）：算好后写入 state，本轮起即作为动态上下限
@@ -1646,6 +1900,8 @@ def main():
                or now.minute % AUX_ALERT_MINUTES == 0)
     sector_due = (SECTOR_ALERT_MINUTES <= 5 or FORCE_RUN or SECTOR_FORCE
                   or now.minute % SECTOR_ALERT_MINUTES == 0)
+    sentiment_due = (SENTIMENT_ALERT_MINUTES <= 5 or FORCE_RUN or MARKET_SENTIMENT_FORCE
+                     or now.minute % SENTIMENT_ALERT_MINUTES == 0)
 
     # 同花顺热榜新面孔 + 人气排名跃升（降频检查；当天每只票只提醒一次）
     hot_source = ""
@@ -1673,6 +1929,17 @@ def main():
     else:
         log(f"本轮跳过板块轮动（每 {SECTOR_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
 
+    # 市场情绪：指数急跌 + 市场宽度双确认，黄/红两级当天各推一次
+    sentiment_source = ""
+    if sentiment_due:
+        try:
+            sentiment_lines, sentiment_source = run_market_sentiment(state, now)
+            hits.extend(sentiment_lines)
+        except Exception as e:
+            log(f"市场情绪异常（不影响其它信号）：{type(e).__name__}: {e}")
+    else:
+        log(f"本轮跳过市场情绪（每 {SENTIMENT_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
+
     if not hits:
         log("本轮无触发条件")
         state["sig_cursor"].update(pending_cursors)
@@ -1699,6 +1966,8 @@ def main():
         src_label += f"＋{hot_source}"
     if sector_source:
         src_label += f"＋{sector_source}"
+    if sentiment_source:
+        src_label += f"＋{sentiment_source}"
     text = (f"### {DINGTITLE}\n\n"
             + "\n".join(hits)
             + f"\n\n> 数据源：{src_label}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
@@ -1722,6 +1991,7 @@ def main():
     else:
         # 推送失败：回滚本轮新增的触发记录与游标，下一轮会重试，避免漏报
         state["fired"] = fired_before
+        state["sentiment_fired"] = sentiment_fired_before
         save_state(state)
         if pending_cursors:
             log("分时信号游标保持不动，下一轮将重新检查并重推")

@@ -193,6 +193,21 @@ jobs:
           SECTOR_ALERT_MINUTES: ${{ secrets.SECTOR_ALERT_MINUTES }}
           # 选填：热榜人气检查间隔（分钟，默认10=频率减半；5=恢复每轮）
           AUX_ALERT_MINUTES: ${{ secrets.AUX_ALERT_MINUTES }}
+          # 选填：市场情绪监控（默认开启，设 MARKET_SENTIMENT_ENABLED=0 关闭）
+          MARKET_SENTIMENT_ENABLED: ${{ secrets.MARKET_SENTIMENT_ENABLED }}
+          MARKET_SENTIMENT_FORCE: ${{ secrets.MARKET_SENTIMENT_FORCE }}
+          SENTIMENT_INDEX_CODES: ${{ secrets.SENTIMENT_INDEX_CODES }}
+          SENTIMENT_INDEX_WARN: ${{ secrets.SENTIMENT_INDEX_WARN }}
+          SENTIMENT_INDEX_RED: ${{ secrets.SENTIMENT_INDEX_RED }}
+          SENTIMENT_FAST_DROP: ${{ secrets.SENTIMENT_FAST_DROP }}
+          SENTIMENT_UP_WARN: ${{ secrets.SENTIMENT_UP_WARN }}
+          SENTIMENT_UP_RED: ${{ secrets.SENTIMENT_UP_RED }}
+          SENTIMENT_RATIO_WARN: ${{ secrets.SENTIMENT_RATIO_WARN }}
+          SENTIMENT_RATIO_RED: ${{ secrets.SENTIMENT_RATIO_RED }}
+          SENTIMENT_LIMIT_DOWN_WARN: ${{ secrets.SENTIMENT_LIMIT_DOWN_WARN }}
+          SENTIMENT_LIMIT_DOWN_RED: ${{ secrets.SENTIMENT_LIMIT_DOWN_RED }}
+          SENTIMENT_BREADTH_TTL: ${{ secrets.SENTIMENT_BREADTH_TTL }}
+          SENTIMENT_ALERT_MINUTES: ${{ secrets.SENTIMENT_ALERT_MINUTES }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
         run: python3 stock_monitor.py
