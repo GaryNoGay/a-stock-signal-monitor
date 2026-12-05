@@ -124,10 +124,18 @@ def pick(feats, mode):
 
 def run():
     result = defaultdict(list)
-    sectors = sector_list()[:SECTORS]
-    print("回测板块：", sectors, flush=True)
-    for sec_code, sec_name in sectors:
-        members = constituents(sec_code)
+    picked_sectors = []
+    for sec_code, sec_name in sector_list()[:40]:
+        mem = constituents(sec_code)
+        if len(mem) >= 25:
+            picked_sectors.append((sec_code, sec_name, mem))
+            if len(picked_sectors) >= SECTORS:
+                break
+    if not picked_sectors:
+        print("没有成分股足够多的板块，回测终止", flush=True)
+        return
+    print("回测板块：", [(c, n, len(m)) for c, n, m in picked_sectors], flush=True)
+    for sec_code, sec_name, members in picked_sectors:
         print(f"{sec_name} 候选 {len(members)} 只，开始取日K…", flush=True)
         series, mv = {}, {}
         for code, name, cur_mv, _ in members:
@@ -146,6 +154,7 @@ def run():
         base = max(series.values(), key=len)
         dates = [b["date"] for b in base]
         idx = {code: {b["date"]: i for i, b in enumerate(bar)} for code, bar in series.items()}
+        print(f"  {sec_name} 有效日K {len(series)} 只，基准日期 {len(dates)} 天", flush=True)
         for pos in range(65, len(dates) - FORWARD - 1, STEP):
             day = dates[pos]
             feats, fwd = {}, {}
@@ -159,6 +168,9 @@ def run():
                 fwd[code] = (bars[j]["c"] / bars[i]["c"] - 1) * 100
             if len(feats) < 12:
                 continue
+            if day == dates[65]:
+                print(f"  {sec_name} 样本日 {day}：合格候选 "
+                      f"{sum(1 for d in feats.values() if eligible(d))}/{len(feats)}", flush=True)
             bench = sum(fwd[c] for c in feats) / len(feats)
             for mode in ("pct", "score", "layered"):
                 codes = pick(feats, mode)
