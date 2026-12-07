@@ -191,6 +191,9 @@ jobs:
           SECTOR_FORCE: ${{ github.event.inputs.sector_force == 'true' && '1' || '' }}
           # 选填：板块轮动检查间隔（分钟，默认5=每轮检查；10=频率减半）
           SECTOR_ALERT_MINUTES: ${{ secrets.SECTOR_ALERT_MINUTES }}
+          # 选填：题材概念板块轮动（默认开启，设 CONCEPT_ENABLED=0 关闭；行业不受影响）
+          CONCEPT_ENABLED: ${{ secrets.CONCEPT_ENABLED }}
+          CONCEPT_FORCE: ${{ secrets.CONCEPT_FORCE }}
           # 选填：热榜人气检查间隔（分钟，默认10=频率减半；5=恢复每轮）
           AUX_ALERT_MINUTES: ${{ secrets.AUX_ALERT_MINUTES }}
           # 选填：市场情绪监控（默认开启，设 MARKET_SENTIMENT_ENABLED=0 关闭）
