@@ -193,6 +193,12 @@ jobs:
           SECTOR_JUMP: ${{ secrets.SECTOR_JUMP }}
           SECTOR_LEADER_N: ${{ secrets.SECTOR_LEADER_N }}
           SECTOR_LEADER_MODE: ${{ secrets.SECTOR_LEADER_MODE }}
+          # 选填：消息精简（默认收紧板块跃升/领涨股展示，突出买卖提示；详见 README）
+          SECTOR_JUMP_TOP: ${{ secrets.SECTOR_JUMP_TOP }}
+          SECTOR_NEW_RANK: ${{ secrets.SECTOR_NEW_RANK }}
+          SECTOR_LEADER_SHOW_N: ${{ secrets.SECTOR_LEADER_SHOW_N }}
+          SECTOR_LEADER_BRIEF: ${{ secrets.SECTOR_LEADER_BRIEF }}
+          SRC_LABEL_MAX: ${{ secrets.SRC_LABEL_MAX }}
           SECTOR_FORCE: ${{ github.event.inputs.sector_force == 'true' && '1' || '' }}
           # 选填：板块轮动检查间隔（分钟，默认5=每轮检查；10=频率减半）
           SECTOR_ALERT_MINUTES: ${{ secrets.SECTOR_ALERT_MINUTES }}

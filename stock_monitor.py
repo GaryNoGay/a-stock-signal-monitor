@@ -244,7 +244,17 @@ SECTOR_TYPE = env("SECTOR_TYPE", "industry")   # industry / concept
 SECTOR_TOP_N = _env_int("SECTOR_TOP_N", 3)     # 涨幅榜前三板块
 SECTOR_POOL = _env_int("SECTOR_POOL", 100)     # 只比较前 N 名，避免榜单尾部噪声
 SECTOR_JUMP = _env_int("SECTOR_JUMP", 20)      # 排名上升达到多少名算「快速上升」
-SECTOR_LEADER_N = _env_int("SECTOR_LEADER_N", 5)  # 板块前三/跃升展示领涨个股只数，默认5
+SECTOR_LEADER_N = _env_int("SECTOR_LEADER_N", 5)  # 板块打分取数只数（候选池），默认5
+# ── 2026-12-08 消息精简（降噪，突出买卖提示）────────────────────────
+# 背景：一天 50 轮里板块跃升独占 132 条（占一半），把分时买卖提醒淹没。
+# 三处收紧 + 一处尾注精简，买卖信号本身已单独最高优先级推送、不受影响。
+# 想恢复旧行为：SECTOR_JUMP_TOP=3 / SECTOR_NEW_RANK=50 /
+#               SECTOR_LEADER_SHOW_N=5 / SECTOR_LEADER_BRIEF=0 / SRC_LABEL_MAX=99
+SECTOR_JUMP_TOP = _env_int("SECTOR_JUMP_TOP", 2)     # 每轮跃升最多展示条数（原3）
+SECTOR_NEW_RANK = _env_int("SECTOR_NEW_RANK", 20)    # 「新进榜单」判定：进前N名才算（原前50）
+SECTOR_LEADER_SHOW_N = _env_int("SECTOR_LEADER_SHOW_N", 3)  # 板块消息展示领涨股只数（原5）
+SECTOR_LEADER_BRIEF = env("SECTOR_LEADER_BRIEF", "1") != "0"  # 板块消息去评分/标签，只留名称+现价+涨幅
+SRC_LABEL_MAX = _env_int("SRC_LABEL_MAX", 3)         # 合并消息数据源尾注最多显示几个源（其余用「等」）
 # 选股口径：score=四因子综合打分（默认）；pct=旧版只按当日涨幅排名
 SECTOR_LEADER_MODE = env("SECTOR_LEADER_MODE", "score")
 SECTOR_FORCE = env("SECTOR_FORCE") == "1"      # 强制推送一次前三（测试用）
@@ -1530,12 +1540,19 @@ def _fmt_price(v):
         return "-"
 
 
-def _join_sector_leaders(leaders):
-    """领涨股展示：名称（代码）现价 x（+x%）｜评分 xx 标签。
+def _join_sector_leaders(leaders, brief=None):
+    """领涨股展示。brief=True（板块轮动消息默认）：只留名称(代码)+涨幅，去掉
+    现价/评分/标签，压缩篇幅；brief=False（14:30 选股等）：保留完整评分+标签。
     兼容旧版四元组（无评分/标签），避免测试和降级路径报错。"""
+    if brief is None:
+        brief = SECTOR_LEADER_BRIEF
+    show = leaders[:SECTOR_LEADER_SHOW_N] if brief else leaders
     parts = []
-    for item in leaders:
+    for item in show:
         nm, pct, sc, price = item[:4]
+        if brief:
+            parts.append(f"{fmt_stock(nm, sc)} {_fmt_pct(pct)}")
+            continue
         score, tag = (item[4], item[5]) if len(item) >= 6 else (None, "")
         txt = f"{fmt_stock(nm, sc)} 现价 **{_fmt_price(price)}**（{_fmt_pct(pct)}）"
         if score is not None:
@@ -1632,8 +1649,9 @@ def run_sector(state, now, mode="industry"):
             rank = info["r"]
             pinfo = prev.get(code)
             if not pinfo:
-                # 上轮不在池子里，本轮新进前一半，也算明显跃升
-                if rank <= max(SECTOR_POOL // 2, SECTOR_TOP_N):
+                # 上轮不在池子里，本轮新进前 SECTOR_NEW_RANK 名才算跃升
+                # （默认前20，原前50；收紧后大幅减少「新进榜单」噪声）
+                if rank <= SECTOR_NEW_RANK:
                     rise = (pool + 1) - rank
                     jumps.append((rise, code, info, None, "新进榜单"))
                 continue
@@ -1646,7 +1664,7 @@ def run_sector(state, now, mode="industry"):
                 jumps.append((rise, code, info, prank, f"上升{rise}位"))
 
     jumps.sort(key=lambda x: x[0], reverse=True)
-    for rise, code, info, prank, desc in jumps[:3]:
+    for rise, code, info, prank, desc in jumps[:SECTOR_JUMP_TOP]:
         key = f"{cfg['prefix']}|{code}"
         if key in fired:
             log(f"{cfg['tag']}跃升 {info['n']} 今日 {fired[key]} 已提醒，跳过")
@@ -2267,25 +2285,21 @@ def main():
     # ② 其余提醒仍合并成一条：省钉钉额度，也避开 20 条/分钟限流。
     other_ok = True
     if hits:
-        src_label = source
+        src_parts = [source]
         if sig_source and not SIGNAL_SOLO_PUSH:
-            src_label += f"＋{sig_source}"
-        if move_source:
-            src_label += f"＋{move_source}"
-        if level_source:
-            src_label += f"＋{level_source}"
-        if picker_source:
-            src_label += f"＋{picker_source}"
-        if auction_source:
-            src_label += f"＋{auction_source}"
-        if hot_source:
-            src_label += f"＋{hot_source}"
-        if sector_source:
-            src_label += f"＋{sector_source}"
-        if concept_source:
-            src_label += f"＋{concept_source}"
-        if sentiment_source:
-            src_label += f"＋{sentiment_source}"
+            src_parts.append(sig_source)
+        for extra in (move_source, level_source, picker_source, auction_source,
+                      hot_source, sector_source, concept_source, sentiment_source):
+            if extra:
+                src_parts.append(extra)
+        src_parts = [p for p in src_parts if p]
+        # 数据源尾注精简：默认最多显示前 3 个源，其余折叠成「等 N 源」
+        # （原来会把 10 个源名全拼上，一条告警正文没几行、尾注却占半屏）
+        if SRC_LABEL_MAX > 0 and len(src_parts) > SRC_LABEL_MAX:
+            src_label = ("＋".join(src_parts[:SRC_LABEL_MAX])
+                         + f" 等{len(src_parts)}源")
+        else:
+            src_label = "＋".join(src_parts) or "-"
         text = (f"### {DINGTITLE}\n\n"
                 + "\n".join(hits)
                 + f"\n\n> 数据源：{src_label}｜{now_text}")
