@@ -6,7 +6,8 @@
 运行形态：单次执行（跑一遍就退出），由 GitHub Actions 定时触发
 依赖：仅 Python 3 标准库，无需 pip install，省 Actions 运行时长
 
-监控多路信号，合并在同一条钉钉消息里推送：
+监控多路信号：分时买卖信号单独发钉钉（最高优先级、最先推送），
+其余提醒仍合并成一条消息推送：
   1) 价格阈值：仅对 STOCK_RULES 里填了上限/下限的标的生效；当前 5 只股票
      价格阈值均留空，只盯分时信号（宙邦转债已于 2026-11-27 移除）。
   2) 分时买卖提示指标：tdx_signal.py 复现通达信 1 分钟周期副图公式，
@@ -31,6 +32,8 @@
   STOCK_RULES        选填  监控规则，JSON 或多行文本，格式见 load_rules()；
                            留空时使用 DEFAULT_RULES 的默认规则
   SIGNAL_ENABLED     选填  设为 0 时关闭分时指标信号（价格阈值仍照常监控）
+  SIGNAL_SOLO_PUSH   选填  默认 1：每条分时买/卖信号单独发一条钉钉、优先推送，
+                           不和其它提醒合并；设 0 恢复全部合并成一条
   SIGNAL_CODES       选填  只对这些代码算分时信号，逗号分隔；留空=全部标的
   REALTIME_PRICE_FIX 选填  设为 0 关闭实时价修正（默认开启）：当前分钟用实时快照价
                            覆盖收盘价算指标，贴近通达信分时图；只改当前根、历史不动
@@ -152,9 +155,10 @@ SECRET = env("DINGTALK_SECRET")
 DINGTITLE = env("DINGTALK_TITLE", "重要提醒")
 KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 
-# 默认监控规则（兜底用）：10 只股票，价格阈值留空=只盯分时买卖信号。
+# 默认监控规则（兜底用）：11 只股票，价格阈值留空=只盯分时买卖信号。
 # 宙邦转债已于 2026-11-27 从监控中移除；南大光电于 2026-11-30 加入；
-# 博迁新材/长电科技/有研新材/中国稀土于 2026-12-01 加入。
+# 博迁新材/长电科技/有研新材/中国稀土于 2026-12-01 加入；
+# 株冶集团于 2026-12-08 加入（云端 STOCK_RULES 已同步）。
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
 DEFAULT_RULES = "\n".join([
     "sz002436,兴森科技,,",
@@ -167,6 +171,7 @@ DEFAULT_RULES = "\n".join([
     "sh600584,长电科技,,",
     "sh600206,有研新材,,",
     "sz000831,中国稀土,,",
+    "sh600961,株冶集团,,",
 ])
 RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
 STATE_FILE = env("STATE_FILE", "state.json")
@@ -305,6 +310,9 @@ MOVE_FORCE = env("MOVE_FORCE") == "1"                    # 强制检查一次（
 # 分时指标信号开关。SIGNAL_CODES 留空表示对 STOCK_RULES 里的所有标的都计算；
 # 只想对其中几只算时，填逗号分隔代码，如 "sz123158,sz000001"
 SIGNAL_ENABLED = env("SIGNAL_ENABLED", "1") != "0"
+# 买卖信号单独推送（2026-12-08 新增，默认开）：每条分时买/卖信号各发一条钉钉，
+# 标题带【买卖提醒·最高优先级】，在其它合并告警之前推送；设 0 恢复旧合并模式。
+SIGNAL_SOLO_PUSH = env("SIGNAL_SOLO_PUSH", "1") != "0"
 SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
                if c.strip()}
 
@@ -720,11 +728,14 @@ def _count_tone(value, good_high, good_line, bad_line):
     return "neutral"
 
 
-def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=None):
+def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=None,
+                      signals_out=None):
     """回放 1 分钟 K 线，检测通达信分时买卖指标信号。
 
     bars_out 传入 dict 时，会把每只标的已抓的分钟线回填，供「盘中异动」复用，
     避免为急涨急跌/放量再发一次请求（零新增请求）。
+    signals_out 传入 list 时，每条买/卖信号写进该列表（由 main 单独高优先级推送），
+    hits 返回空列表；不传时保持旧行为，信号仍并入 hits。
 
     返回 (hits 文本列表, 待提交的游标 dict, 数据源名)。
     游标不直接写进 state：只有本轮钉钉推送成功（或本轮无待发消息）时，
@@ -841,7 +852,9 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
 
         if not picked:
             continue
-        # 买 / 卖分行展示，仍合并进同一条钉钉消息（省额度、避限流）
+        # 买 / 卖分行展示：默认由 main 逐条单独推送（最高优先级）；
+        # 未启用单独推送时（SIGNAL_SOLO_PUSH=0）仍并回同一条钉钉消息。
+        target = signals_out if signals_out is not None else hits
         for side, label in (("buy", "买入"), ("sell", "卖出")):
             group = [(b, s) for b, s in picked if s["side"] == side]
             if not group:
@@ -863,7 +876,7 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
                 else:
                     lv_txt = "压力/支撑 --"
                 tail = f"，{lv_txt}"
-            hits.append(
+            target.append(
                 f"- {fmt_stock(r['name'], code)} {fmt_type(f'分时{label}信号')} {span}："
                 + "、".join(fmt_signal_name(x) for x in names)
                 + f"｜现价 **{price:.3f}**（{chg_txt}）{tail}"
@@ -2107,16 +2120,29 @@ def main():
             )
 
     # 分时买卖指标信号（与价格阈值并行；异常不能影响价格监控这条主线）
+    # 默认每条信号单独推送（SIGNAL_SOLO_PUSH=1），先在 sig_lines 里攒着，
+    # 等所有模块跑完后优先发送；其它告警仍合并成一条。
     pending_cursors = {}
     sig_source = ""
     bars_cache = {}   # 分时信号已抓的分钟线，回传给盘中异动复用，零新增请求
+    sig_lines = []
+    signal_fired_keys = set()
+    fired_before_signal = dict(fired)
     try:
         sig_hits, pending_cursors, sig_source = check_tdx_signals(
-            rules, state, now, prices, SNAPSHOT_CHANGES, bars_out=bars_cache)
-        hits.extend(sig_hits)
+            rules, state, now, prices, SNAPSHOT_CHANGES, bars_out=bars_cache,
+            signals_out=sig_lines if SIGNAL_SOLO_PUSH else None)
+        if SIGNAL_SOLO_PUSH:
+            # 只记录信号这一段时间新增的 fired 键，便于分开提交/回滚
+            signal_fired_keys = set(fired) - set(fired_before_signal)
+            log(f"分时信号 {len(sig_lines)} 条将单独高优先级推送")
+        else:
+            hits.extend(sig_hits)
     except Exception as e:
         log(f"分时信号检查异常（价格阈值不受影响）：{type(e).__name__}: {e}")
         pending_cursors = {}
+        sig_lines = []
+        signal_fired_keys = set()
         state["fired"] = fired_before  # 避免留下「已标记却没推送」的半个状态
 
     # 个股盘中异动：5分钟急涨急跌 + 放量异动（复用上面的分钟线与行情快照）
@@ -2198,7 +2224,7 @@ def main():
     else:
         log(f"本轮跳过市场情绪（每 {SENTIMENT_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
 
-    if not hits:
+    if not hits and not sig_lines:
         log("本轮无触发条件")
         state["sig_cursor"].update(pending_cursors)
         if hot_snapshot:
@@ -2216,35 +2242,73 @@ def main():
         save_state(state)
         return 0
 
-    # 多条触发合并成一条消息发送：既省钉钉每月额度，也避开 20 条/分钟限流
-    src_label = source + (f"＋{sig_source}" if sig_source else "")
-    if move_source:
-        src_label += f"＋{move_source}"
-    if level_source:
-        src_label += f"＋{level_source}"
-    if picker_source:
-        src_label += f"＋{picker_source}"
-    if auction_source:
-        src_label += f"＋{auction_source}"
-    if hot_source:
-        src_label += f"＋{hot_source}"
-    if sector_source:
-        src_label += f"＋{sector_source}"
-    if concept_source:
-        src_label += f"＋{concept_source}"
-    if sentiment_source:
-        src_label += f"＋{sentiment_source}"
-    text = (f"### {DINGTITLE}\n\n"
-            + "\n".join(hits)
-            + f"\n\n> 数据源：{src_label}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
-    # 钉钉自定义关键词校验扫描原始 markdown；HTML 注释不显示但会被计入，
-    # 这样旧机器人安全设置（股价预警）无需改动即可继续推送。
-    if KEYWORD and KEYWORD not in text:
-        text += f"\n\n<!-- {KEYWORD} -->"
+    now_text = f"{now:%Y-%m-%d %H:%M:%S} (UTC+8)"
 
-    if send_dingtalk(DINGTITLE, text):
-        log(f"推送成功，共 {len(hits)} 条告警")
+    # ① 买卖信号最高优先级：每条单独一条钉钉，先于其它合并提醒发出。
+    sig_title = f"【买卖提醒·最高优先级】{DINGTITLE}"
+    sig_src = source + (f"＋{sig_source}" if sig_source else "")
+    signal_ok = True
+    for line in sig_lines:
+        sig_text = (f"### {sig_title}\n\n"
+                    f"{line}\n\n"
+                    f"> 优先级：最高｜数据源：{sig_src}｜{now_text}")
+        # 钉钉关键词校验：HTML 注释隐藏携带，界面不可见
+        if KEYWORD and KEYWORD not in sig_text:
+            sig_text += f"\n\n<!-- {KEYWORD} -->"
+        if not send_dingtalk(sig_title, sig_text):
+            signal_ok = False
+    if sig_lines:
+        log(f"买卖提醒 {len(sig_lines)} 条单独推送：{'成功' if signal_ok else '失败'}")
+
+    # ② 其余提醒仍合并成一条：省钉钉额度，也避开 20 条/分钟限流。
+    other_ok = True
+    if hits:
+        src_label = source
+        if sig_source and not SIGNAL_SOLO_PUSH:
+            src_label += f"＋{sig_source}"
+        if move_source:
+            src_label += f"＋{move_source}"
+        if level_source:
+            src_label += f"＋{level_source}"
+        if picker_source:
+            src_label += f"＋{picker_source}"
+        if auction_source:
+            src_label += f"＋{auction_source}"
+        if hot_source:
+            src_label += f"＋{hot_source}"
+        if sector_source:
+            src_label += f"＋{sector_source}"
+        if concept_source:
+            src_label += f"＋{concept_source}"
+        if sentiment_source:
+            src_label += f"＋{sentiment_source}"
+        text = (f"### {DINGTITLE}\n\n"
+                + "\n".join(hits)
+                + f"\n\n> 数据源：{src_label}｜{now_text}")
+        if KEYWORD and KEYWORD not in text:
+            text += f"\n\n<!-- {KEYWORD} -->"
+        other_ok = send_dingtalk(DINGTITLE, text)
+        if other_ok:
+            log(f"其它提醒推送成功，共 {len(hits)} 条告警")
+
+    # ③ 分别提交/回滚：买卖信号与其它提醒各自独立，一边失败不影响另一边。
+    #    某一边失败时只回滚那一边本轮新增的 fired 键，下一轮自动重试，避免漏报。
+    keep = dict(fired_before)
+    for k, v in fired.items():
+        if k in fired_before:
+            continue
+        if k in signal_fired_keys:
+            if signal_ok:
+                keep[k] = v
+        elif other_ok:
+            keep[k] = v
+    state["fired"] = keep
+    if signal_ok and (SIGNAL_SOLO_PUSH or other_ok):
         state["sig_cursor"].update(pending_cursors)
+    elif pending_cursors:
+        log("分时信号游标保持不动，下一轮将重新检查并重推")
+
+    if other_ok:
         if hot_snapshot:
             state["hot_prev"] = hot_snapshot   # 推送成功才推进热榜基线
         if hot_rank_snapshot is not None:
@@ -2257,18 +2321,14 @@ def main():
             state["concept_prev"] = concept_prev  # 概念快照同上，成功才推进
         if concept_top is not None:
             state["concept_top"] = concept_top
-        save_state(state)
     else:
-        # 推送失败：回滚本轮新增的触发记录与游标，下一轮会重试，避免漏报
-        state["fired"] = fired_before
         state["sentiment_fired"] = sentiment_fired_before
-        save_state(state)
-        if pending_cursors:
-            log("分时信号游标保持不动，下一轮将重新检查并重推")
-        if not WEBHOOK:
-            log("未配置 Webhook，已回滚触发状态（配置后下一轮会重新提醒）")
-        else:
-            log("推送失败，已回滚触发状态，下一轮将重试")
+        log("其它提醒推送失败，已回滚对应触发状态，下一轮将重试")
+    if sig_lines and not signal_ok:
+        log("买卖提醒推送失败，已回滚本轮信号去重与游标，下一轮将重推")
+    if (not signal_ok or not other_ok) and not WEBHOOK:
+        log("未配置 Webhook，已回滚触发状态（配置后下一轮会重新提醒）")
+    save_state(state)
     return 0
 
 
