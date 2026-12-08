@@ -624,7 +624,9 @@ def send_dingtalk(title, markdown_text):
 # 与 tdx_signal.py 里的 10 类信号名保持一致；钉钉 markdown 支持 <font> + ** 加粗。
 # 深红 #C00000 / 浅红 #FF6666；深绿 #008000 / 浅绿 #66CC66。
 NORMAL_BUY_SIGNAL_NAMES = ("★买", "下单买入", "准备买入", "低吸买点")
-STRONG_BUY_SIGNAL_NAMES = ("超强买点",)
+# 黄金买点：通达信 COLORMAGENTA（洋红），比超强买点更稀有，单列并着色
+STRONG_BUY_SIGNAL_NAMES = ("超强买点", "黄金买点")
+GOLD_BUY_SIGNAL_NAMES = ("黄金买点",)
 NORMAL_SELL_SIGNAL_NAMES = ("★卖", "下单卖出", "准备卖出", "高抛卖点")
 STRONG_SELL_SIGNAL_NAMES = ("超强卖点",)
 BUY_SIGNAL_NAMES = NORMAL_BUY_SIGNAL_NAMES + STRONG_BUY_SIGNAL_NAMES
@@ -655,6 +657,8 @@ def fmt_type(text):
 def fmt_signal_name(name):
     """钉钉消息里的信号名样式：超强信号深色、普通信号浅色，全部加粗。
     颜色用十六进制确保各端一致，未知信号保持反引号代码样式。"""
+    if name in GOLD_BUY_SIGNAL_NAMES:
+        return f'**<font color=#C000C0>{name}</font>**'
     if name in STRONG_BUY_SIGNAL_NAMES:
         return f'**<font color=#C00000>{name}</font>**'
     if name in NORMAL_BUY_SIGNAL_NAMES:

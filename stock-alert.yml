@@ -132,6 +132,9 @@ jobs:
           SIGNAL_CODES: ${{ secrets.SIGNAL_CODES }}
           # 选填：默认 1=每条分时买卖信号单独发钉钉且优先推送；设 0 恢复全部合并
           SIGNAL_SOLO_PUSH: ${{ secrets.SIGNAL_SOLO_PUSH }}
+          SUPER_TRIPLE_FILTER: ${{ secrets.SUPER_TRIPLE_FILTER }}
+          TRIPLE_TREND_RATIO: ${{ secrets.TRIPLE_TREND_RATIO }}
+          TRIPLE_VOL_RATIO: ${{ secrets.TRIPLE_VOL_RATIO }}
           # 选填：实时价修正默认开启（当前分钟用实时快照价贴近通达信）；设 0 关闭
           REALTIME_PRICE_FIX: ${{ secrets.REALTIME_PRICE_FIX }}
           # 选填：全市场日线选股，设 1 开启；仅在 PICKER_TIME（默认14:30）±3 分钟内执行

@@ -46,6 +46,7 @@
 """
 
 import json
+import os
 import re
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -55,9 +56,41 @@ CST = timezone(timedelta(hours=8))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
+
+def _env_flag(name, default=True):
+    """读开关：空串（GitHub 未配 Secret）用默认值；只有显式 0 才关闭。"""
+    v = os.getenv(name, "")
+    if v is None or str(v).strip() == "":
+        return default
+    return str(v).strip() != "0"
+
+
+def _env_float(name, default):
+    """读浮点配置：空串（未配 Secret）或非数字时用默认值。"""
+    v = os.getenv(name, "")
+    try:
+        return float(str(v).strip()) if v is not None and str(v).strip() != "" else default
+    except (TypeError, ValueError):
+        return default
+
+
 # 中线1 系数：支撑 = L1 + P1*0.5/8，阻力 = L1 + P1*7/8，
 # 中线1 = (支撑+阻力)/2 = L1 + P1 * (0.0625 + 0.875)/2 = L1 + P1*0.46875
 MID_COEF = 0.46875
+
+# 超强买点口径开关（默认开=对齐通达信五重过滤+黄金买点；设 0 回退旧「吸筹强度」口径）
+SUPER_TRIPLE_FILTER = _env_flag("SUPER_TRIPLE_FILTER", True)
+TRIPLE_VOL_RATIO = _env_float("TRIPLE_VOL_RATIO", 1.2)  # 量能过滤：V > MA(V,5) * 此倍数
+TRIPLE_MA_CLOSE = 20      # 趋势过滤：C > MA(C,N) * TRIPLE_TREND_RATIO
+# 趋势过滤系数：通达信原式 C>MA(C,20)（系数1.0）在1分钟周期下与「买点在超卖低位」
+# 天然互斥（买点处 C/MA20 普遍≈0.99），照搬会让超强买点几乎永不触发。
+# 默认放宽到 0.98（买点仍须接近MA20、不追高），实测德福今日多出1个有效信号；
+# 设 1.0 = 严格照通达信公式；设 0 = 关闭趋势过滤。
+TRIPLE_TREND_RATIO = _env_float("TRIPLE_TREND_RATIO", 0.98)
+TRIPLE_MA_VOL = 5         # 量能过滤均线周期
+TRIPLE_FILTER_BARS = 15   # 超强/黄金买点 FILTER 去重周期
+TRIPLE_DIVERGE_BARS = 38  # 底背离 LLV(LOW,N) 周期
+TRIPLE_G_Z = 8            # 低吸买点的 Z:=8（G<Z 且趋势线<Z）
 
 
 def log(msg):
@@ -188,8 +221,10 @@ def _tencent_m1(code, count=320):
         o, c, h, l = _f(row[1]), _f(row[2]), _f(row[3]), _f(row[4])
         if None in (o, c, h, l):
             continue
+        vol = _f(row[5]) if len(row) > 5 else None  # 手数；缺失置 0
         bars.append({"ts": ts, "date": ts[:8],
-                     "open": o, "high": h, "low": l, "close": c})
+                     "open": o, "high": h, "low": l, "close": c,
+                     "vol": vol if vol is not None else 0.0})
     return bars
 
 
@@ -214,8 +249,10 @@ def _sina_m1(code, count=320):
         l, c = _f(it.get("low")), _f(it.get("close"))
         if None in (o, c, h, l):
             continue
+        vol = _f(it.get("volume"))  # 股数，除以100换算成手数，与腾讯口径对齐
         bars.append({"ts": ts, "date": ts[:8],
-                     "open": o, "high": h, "low": l, "close": c})
+                     "open": o, "high": h, "low": l, "close": c,
+                     "vol": (vol / 100.0) if vol is not None else 0.0})
     return bars
 
 
@@ -244,7 +281,8 @@ def _tencent_minute_approx(code, count=320):
         o = prev if prev is not None else price
         bars.append({"ts": date + hhmm, "date": date,
                      "open": o, "close": price,
-                     "high": max(o, price), "low": min(o, price)})
+                     "high": max(o, price), "low": min(o, price),
+                     "vol": 0.0})  # 分时近似源无量，量能过滤将不触发（安全降级）
         prev = price
     return bars[-count:]
 
@@ -506,6 +544,39 @@ def analyze(bars):
     filt_buy = filter_sig([t <= 11 for t in trend], 15)
     filt_sell = filter_sig([t > 89 for t in trend], 15)
 
+    # ===== 超强买点五重过滤（对齐用户通达信「分时TP」公式）=====
+    # 吸货共振:=V7>0; 趋势过滤:=C>MA(C,20); 量能过滤:=V>MA(V,5)*1.2;
+    # 位置过滤:=C<中线1; 超强条件:=(BB OR 低吸买点>0) AND 上述四项;
+    # 超强买点:=FILTER(超强条件,15);
+    # 黄金买点:=FILTER(超强条件 AND 底背离,15);
+    # 底背离:=LOW<=LLV(LOW,38) AND 趋势线>REF(趋势线,1)
+    # 说明：BB=BB1..BB5（不含 BB0「★买」），低吸买点=G 拐头+G<Z+趋势线<8；
+    #      位置由「位置过滤」统一判断，故 BB/低吸 原始条件里不含 C<中线1。
+    vols = [b.get("vol", 0.0) or 0.0 for b in bars]
+    ma20 = sma(close, TRIPLE_MA_CLOSE, 1)     # MA(C,20)，通达信 MA=SMA(X,N,1)
+    ma5vol = sma(vols, TRIPLE_MA_VOL, 1)      # MA(V,5)
+    ll38 = llv(low, TRIPLE_DIVERGE_BARS)
+    t1s = ref(trend, 1)
+
+    five_cond, gold_cond = [], []
+    for i in range(n):
+        bb = ((_lt(t1[i], 11) and _gt(t1[i], 6) and c11[i])
+              or (_lt(t1[i], 6) and _gt(t1[i], 3) and c6[i])
+              or (_lt(t1[i], 3) and _gt(t1[i], 1) and c3[i])
+              or (_lt(t1[i], 1) and _gt(t1[i], 0) and c1[i])
+              or (_lt(t1[i], 0) and c0[i]))
+        dixi = (g1[i] is not None and g2[i] is not None and G[i] > g1[i]
+                and g1[i] < g2[i] and G[i] < TRIPLE_G_Z and trend[i] < TRIPLE_G_Z)
+        trend_ok = (TRIPLE_TREND_RATIO <= 0
+                    or close[i] > ma20[i] * TRIPLE_TREND_RATIO)
+        ok = (bb or dixi) and (absorb[i] > 0) and trend_ok \
+             and (vols[i] > ma5vol[i] * TRIPLE_VOL_RATIO) and (close[i] < mid[i])
+        five_cond.append(bool(ok))
+        diverge = (low[i] <= ll38[i]) and (t1s[i] is not None and trend[i] > t1s[i])
+        gold_cond.append(bool(ok and diverge))
+    super_filtered = filter_sig(five_cond, TRIPLE_FILTER_BARS)
+    gold_filtered = filter_sig(gold_cond, TRIPLE_FILTER_BARS)
+
     out = []
     for i, b in enumerate(bars):
         t, m, c = trend[i], mid[i], close[i]
@@ -545,28 +616,40 @@ def analyze(bars):
             add("低吸买点", "buy", "state",
                 f"G 拐头向上（{_fmt(g1[i])}→{_fmt(G[i])}）且趋势线<8，" + base)
 
-        # 超强买点：任一分时买点 + 同一分钟主力吸筹够强（VAR7>=峰值×门槛）→ 升级提示。
-        # 不直接用 VAR7>0：该值经 EMA 平滑后几乎全天为正（实测 316/320 分钟），
-        # 用相对强度门槛才能筛出真正吸筹放量的分钟，让「超强」名副其实。
-        # 去掉本分钟已加入的普通买点，避免普通/超强重复推送；去重节奏取最宽松者
-        # （state 优先于 cross，保证一天最多一次，不刷屏）。
+        # 超强买点 / 黄金买点（对齐通达信「分时TP」公式）：
+        # 按五重过滤 + FILTER(...,15) 判定，命中时替换本分钟普通买点避免重复推送。
+        # 黄金买点 = 五重过滤 + 底背离（更稀有），优先级高于超强买点。
+        # SUPER_TRIPLE_FILTER=0 时回退旧「吸筹 VAR7>=峰值×0.4」口径。
         buy_hits = [s for s in signals[buy_start:] if s["side"] == "buy"]
-        if buy_hits and absorb[i] >= absorb_line and absorb_line > 0:
-            del signals[buy_start:]
+        if buy_hits:
             orig_names = list(dict.fromkeys(s["name"] for s in buy_hits))
             kind = "state" if any(s["kind"] == "state" for s in buy_hits) else "cross"
-            add("超强买点", "buy", kind,
-                f"分时买点（{'、'.join(orig_names)}）叠加主力吸筹放量 "
-                f"VAR7={absorb[i]:.2f}（门槛 {absorb_line:.2f}），" + base)
+            if SUPER_TRIPLE_FILTER:
+                if gold_filtered[i]:
+                    del signals[buy_start:]
+                    add("黄金买点", "buy", kind,
+                        f"分时买点（{'、'.join(orig_names)}）通过五重过滤＋底背离 "
+                        f"(低点≤38分钟新低 且 趋势线拐头向上)，" + base)
+                elif super_filtered[i]:
+                    del signals[buy_start:]
+                    add("超强买点", "buy", kind,
+                        f"分时买点（{'、'.join(orig_names)}）通过五重过滤 "
+                        f"(吸筹V7>0、价≥{TRIPLE_MA_CLOSE}均线×{TRIPLE_TREND_RATIO}、"
+                        f"量>MA5×{TRIPLE_VOL_RATIO}、价<中线1)，" + base)
+            elif absorb[i] >= absorb_line and absorb_line > 0:
+                del signals[buy_start:]
+                add("超强买点", "buy", kind,
+                    f"分时买点（{'、'.join(orig_names)}）叠加主力吸筹放量 "
+                    f"VAR7={absorb[i]:.2f}（门槛 {absorb_line:.2f}），" + base)
 
         # 普通买点过滤：紧贴中线（跌得不够深）的买点误报率高，丢弃。
-        # 放在超强买点判断之后：命中超强时普通买点已被替换成「超强买点」，
-        # 这里按名字排除，保证超强买点不受影响（用户要求超强买点逻辑不动）。
+        # 放在超强买点判断之后：命中超强/黄金时普通买点已被替换，
+        # 这里按名字排除，保证升级信号不受影响。
         if BUY_BELOW_MID_PCT > 0 and m:
             below_pct = (1 - c / m) * 100  # 现价低于中线的百分比，买点场景下恒为正
             if below_pct < BUY_BELOW_MID_PCT:
                 signals[buy_start:] = [s for s in signals[buy_start:]
-                                       if s["name"] == "超强买点"]
+                                       if s["name"] in ("超强买点", "黄金买点")]
 
         # ---------------- 卖出 ----------------
         # 卖点过滤：现价距中线过远（仍在强势区）时，趋势线高位回落多为洗盘而非真跌，
