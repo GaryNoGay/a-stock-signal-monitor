@@ -647,8 +647,14 @@ STRONG_BUY_SIGNAL_NAMES = ("超强买点", "黄金买点")
 GOLD_BUY_SIGNAL_NAMES = ("黄金买点",)
 NORMAL_SELL_SIGNAL_NAMES = ("★卖", "下单卖出", "准备卖出", "高抛卖点")
 STRONG_SELL_SIGNAL_NAMES = ("超强卖点",)
+# 卖点分级（2026-12-09）：
+#   黄金卖点 = 过 0.5 中线过滤的那几类（展示层统一叫法，内部仍按原名去重/保留 detail）；
+#   普通卖点 = tdx_signal 新增的「跌破阻力线(上轨)」，不看中线、走合并提醒。
+GOLD_SELL_SIGNAL_NAME = "黄金卖点"
+NORMAL_SELL_NEW_NAME = "普通卖点"
+MIDLINE_SELL_NAMES = NORMAL_SELL_SIGNAL_NAMES + STRONG_SELL_SIGNAL_NAMES
 BUY_SIGNAL_NAMES = NORMAL_BUY_SIGNAL_NAMES + STRONG_BUY_SIGNAL_NAMES
-SELL_SIGNAL_NAMES = NORMAL_SELL_SIGNAL_NAMES + STRONG_SELL_SIGNAL_NAMES
+SELL_SIGNAL_NAMES = MIDLINE_SELL_NAMES + (NORMAL_SELL_NEW_NAME,)
 
 # 消息元素着色：股票名称蓝色（统一带代码）、板块名称紫色、提示类型橙色。
 STOCK_NAME_COLOR = "#1E90FF"
@@ -684,6 +690,12 @@ def fmt_signal_name(name):
     if name in STRONG_SELL_SIGNAL_NAMES:
         return f'**<font color=#008000>{name}</font>**'
     if name in NORMAL_SELL_SIGNAL_NAMES:
+        return f'**<font color=#66CC66>{name}</font>**'
+    if name in (GOLD_SELL_SIGNAL_NAME,):
+        # 黄金卖点：与黄金买点同档，洋红加粗（比超强卖点更醒目）
+        return f'**<font color=#C000C0>{name}</font>**'
+    if name in (NORMAL_SELL_NEW_NAME,):
+        # 普通卖点：浅绿加粗（跌破阻力线，低优先级合并提醒）
         return f'**<font color=#66CC66>{name}</font>**'
     return f"`{name}`"
 
@@ -751,13 +763,15 @@ def _count_tone(value, good_high, good_line, bad_line):
 
 
 def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=None,
-                      signals_out=None):
+                      signals_out=None, normal_sell_out=None):
     """回放 1 分钟 K 线，检测通达信分时买卖指标信号。
 
     bars_out 传入 dict 时，会把每只标的已抓的分钟线回填，供「盘中异动」复用，
     避免为急涨急跌/放量再发一次请求（零新增请求）。
-    signals_out 传入 list 时，每条买/卖信号写进该列表（由 main 单独高优先级推送），
-    hits 返回空列表；不传时保持旧行为，信号仍并入 hits。
+    signals_out 传入 list 时，每条买/黄金卖信号写进该列表（由 main 单独高优先级推送）。
+    normal_sell_out 传入 list 时，「普通卖点（跌破阻力线）」写进该列表走合并提醒；
+    不传则仍并入 signals_out/hits（旧行为）。
+    hits 返回其余信号（signals_out 不传时含全部）。
 
     返回 (hits 文本列表, 待提交的游标 dict, 数据源名)。
     游标不直接写进 state：只有本轮钉钉推送成功（或本轮无待发消息）时，
@@ -876,12 +890,26 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
             continue
         # 买 / 卖分行展示：默认由 main 逐条单独推送（最高优先级）；
         # 未启用单独推送时（SIGNAL_SOLO_PUSH=0）仍并回同一条钉钉消息。
+        # 卖点分级：中线卖点→「黄金卖点」走单独高优先级；「普通卖点」(跌破阻力线)
+        # 走 normal_sell_out（合并提醒），避免刷屏冲淡黄金卖点。
         target = signals_out if signals_out is not None else hits
+        # 先把本轮新信号按「是否普通卖点」拆成两组，保证同一轮里两类卖点不混在一条里
+        buckets = []
         for side, label in (("buy", "买入"), ("sell", "卖出")):
-            group = [(b, s) for b, s in picked if s["side"] == side]
-            if not group:
-                continue
-            names = list(dict.fromkeys(s["name"] for _, s in group))
+            normal = [(b, s) for b, s in picked
+                      if s["side"] == side and s["name"] == NORMAL_SELL_NEW_NAME]
+            other = [(b, s) for b, s in picked
+                     if s["side"] == side and s["name"] != NORMAL_SELL_NEW_NAME]
+            if other:
+                buckets.append((other, label, side, False))
+            if normal:
+                buckets.append((normal, label, side, True))
+
+        for group, label, side, is_normal in buckets:
+            # 中线卖点展示层统一叫「黄金卖点」（内部仍按原名去重、detail 保留原类）
+            shown_names = [GOLD_SELL_SIGNAL_NAME if (side == "sell" and s["name"] in MIDLINE_SELL_NAMES)
+                           else s["name"] for _, s in group]
+            names = list(dict.fromkeys(shown_names))
             times = sorted({b["hhmm"] for b, _ in group})
             span = times[0] if len(times) == 1 else f"{times[0]}~{times[-1]}"
             last = group[-1][0]
@@ -898,11 +926,16 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
                 else:
                     lv_txt = "压力/支撑 --"
                 tail = f"，{lv_txt}"
-            target.append(
+            line = (
                 f"- {fmt_stock(r['name'], code)} {fmt_type(f'分时{label}信号')} {span}："
                 + "、".join(fmt_signal_name(x) for x in names)
                 + f"｜现价 **{price:.3f}**（{chg_txt}）{tail}"
             )
+            # 普通卖点（跌破阻力线）走合并提醒，避免刷屏冲淡黄金卖点
+            if is_normal and normal_sell_out is not None:
+                normal_sell_out.append(line)
+            else:
+                target.append(line)
     return hits, pending, "/".join(dict.fromkeys(sources))
 
 
@@ -2156,22 +2189,31 @@ def main():
     sig_source = ""
     bars_cache = {}   # 分时信号已抓的分钟线，回传给盘中异动复用，零新增请求
     sig_lines = []
+    normal_sell_lines = []   # 普通卖点（跌破阻力线）：走合并提醒，不单独占一条钉钉
     signal_fired_keys = set()
     fired_before_signal = dict(fired)
     try:
         sig_hits, pending_cursors, sig_source = check_tdx_signals(
             rules, state, now, prices, SNAPSHOT_CHANGES, bars_out=bars_cache,
-            signals_out=sig_lines if SIGNAL_SOLO_PUSH else None)
+            signals_out=sig_lines if SIGNAL_SOLO_PUSH else None,
+            normal_sell_out=normal_sell_lines)
         if SIGNAL_SOLO_PUSH:
-            # 只记录信号这一段时间新增的 fired 键，便于分开提交/回滚
-            signal_fired_keys = set(fired) - set(fired_before_signal)
-            log(f"分时信号 {len(sig_lines)} 条将单独高优先级推送")
+            # 只记录信号这一段时间新增的 fired 键，便于分开提交/回滚。
+            # 普通卖点并入合并提醒，其 fired 键要跟合并推送一起回滚，故从
+            # signal_fired_keys 里排除（落到提交逻辑的 other_ok 分支）。
+            signal_fired_keys = {
+                k for k in (set(fired) - set(fired_before_signal))
+                if f"|sig|{NORMAL_SELL_NEW_NAME}|" not in k
+            }
+            log(f"分时信号 {len(sig_lines)} 条将单独高优先级推送；"
+                f"普通卖点 {len(normal_sell_lines)} 条并入合并提醒")
         else:
             hits.extend(sig_hits)
     except Exception as e:
         log(f"分时信号检查异常（价格阈值不受影响）：{type(e).__name__}: {e}")
         pending_cursors = {}
         sig_lines = []
+        normal_sell_lines = []
         signal_fired_keys = set()
         state["fired"] = fired_before  # 避免留下「已标记却没推送」的半个状态
 
@@ -2291,10 +2333,13 @@ def main():
         log(f"买卖提醒 {len(sig_lines)} 条单独推送：{'成功' if signal_ok else '失败'}")
 
     # ② 其余提醒仍合并成一条：省钉钉额度，也避开 20 条/分钟限流。
+    #    普通卖点（跌破阻力线）并入这里，不占单独钉钉、冲淡不了黄金卖点。
+    if normal_sell_lines:
+        hits = [fmt_type("普通卖点·跌破阻力线")] + normal_sell_lines + hits
     other_ok = True
     if hits:
         src_parts = [source]
-        if sig_source and not SIGNAL_SOLO_PUSH:
+        if sig_source and (not SIGNAL_SOLO_PUSH or normal_sell_lines):
             src_parts.append(sig_source)
         for extra in (move_source, level_source, picker_source, auction_source,
                       hot_source, sector_source, concept_source, sentiment_source):

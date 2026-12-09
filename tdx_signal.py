@@ -28,8 +28,12 @@
 信号清单（买 4 类 + 卖 4 类 + 叠加 2 类）
   买：★买(BB0) / 下单买入(BB) / 准备买入(AA) / 低吸买点
   卖：★卖(DD0) / 下单卖出(DD) / 准备卖出(CC) / 高抛卖点
-      过滤：现价距中线1 超过 SELL_NEAR_MID_PCT（默认 1%）的卖点丢弃，
+      过滤：现价距中线1 超过 SELL_NEAR_MID_PCT（默认 0.5%）的卖点丢弃，
             只在强势衰竭（贴近中线）时认可，减少卖飞；设 0 关闭过滤。
+          这几类贴中线的卖点在展示层统一叫「黄金卖点」（最高优先级单独推送）。
+  分级卖点：普通卖点 = 现价自上而下穿越分时阻力线（上轨 = 日低+P1*0.875），
+            不看中线距离、每次穿越都报（按 bar 时间戳去重），合并进普通提醒；
+            RESISTANCE_SELL_ENABLED=0 关闭。
   叠加：超强买点 = 任一分时买点 且 同一分钟主力吸筹够强
         （VAR7 为通达信「主力吸货」VAR1~VAR7 公式复现，见 absorb_values；
          门槛为 VAR7 >= 本轮峰值 × STRONG_ABSORB_RATIO，默认 0.4）
@@ -341,6 +345,36 @@ def midline_series(bars):
     return out
 
 
+def resistance_series(bars):
+    """逐 bar 因果「阻力线」= 分时主图上轨 = L1 + P1*0.875（红线）。
+
+    与 midline_series 完全同源：H1=MAX(昨收,当日累计最高)、L1=MIN(昨收,当日累计最低)、
+    P1=H1-L1。系数 0.875 对应主图公式「上轨:=日低+P1*0.875」。无未来函数。
+    """
+    days = {}
+    for b in bars:
+        days.setdefault(b["date"], []).append(b)
+    day_list = sorted(days)
+    prev_close = {}
+    for i, day in enumerate(day_list):
+        prev_close[day] = (days[day_list[i - 1]][-1]["close"]
+                           if i > 0 else days[day][0]["open"])
+
+    out = []
+    cur_day = None
+    cum_h = cum_l = None
+    for b in bars:
+        if b["date"] != cur_day:
+            cur_day = b["date"]
+            cum_h, cum_l = b["high"], b["low"]
+        else:
+            cum_h, cum_l = max(cum_h, b["high"]), min(cum_l, b["low"])
+        pc = prev_close[cur_day]
+        h1, l1 = max(pc, cum_h), min(pc, cum_l)
+        out.append(l1 + (h1 - l1) * 0.875)
+    return out
+
+
 # 超强买点的吸筹强度门槛：VAR7 >= 该股本轮K线峰值 × 此比例。
 # 用相对值而非绝对数值，是因为不同股票的 VAR7 量级能差一倍以上（实测生益峰值约31、
 # 德福约66），固定数值会导致有的股票几乎全命中、有的几乎不命中。0.4 实测三只均约
@@ -362,6 +396,13 @@ STRONG_DISTRIB_RATIO = 0.4
 # 2026-12-08 生产口径复核：1.0% 时超额 -0.001%(t=-0.02)，0.5% 时 n=97、
 # 胜52.6%、超额 +0.094%(t=1.44)，故默认改 0.5。设 1.0 回退旧行为，设 0 关闭过滤。
 SELL_NEAR_MID_PCT = _env_float("SELL_NEAR_MID_PCT", 0.5)
+
+# 普通卖点（跌破阻力线）：分时主图上的阻力线=上轨=L1+(H1-L1)*0.875，
+# 与中线1 同源、同一套当日累计高低构造，因果无未来函数。
+# 触发：现价 close 自上而下穿越上轨（前一根 close>=上轨、当前 close<上轨）。
+# 不看中线距离、每次穿越都报（按 bar 时间戳去重），在展示层并入普通提醒。
+# 设 0 关闭（回退到只有中线卖点）。
+RESISTANCE_SELL_ENABLED = _env_flag("RESISTANCE_SELL_ENABLED", True)
 
 # 买点过滤：普通买点要求「现价低于中线1 至少此百分比」才认可。
 # 原公式只要求 C<中线1（贴着中线也算），实测紧贴中线（-0.5%~0）的买点
@@ -536,6 +577,7 @@ def analyze(bars):
     trend = ema(v11, 3)
 
     mid = midline_series(bars)
+    resist = resistance_series(bars) if RESISTANCE_SELL_ENABLED else None
     absorb = absorb_values(bars)   # 主力吸筹 VAR7，与 bars 等长
     absorb_peak = max(absorb) if absorb else 0.0
     absorb_line = absorb_peak * STRONG_ABSORB_RATIO  # 强度门槛（相对本轮峰值）
@@ -715,6 +757,15 @@ def analyze(bars):
             if dist_pct > SELL_NEAR_MID_PCT:
                 signals[sell_start:] = [s for s in signals[sell_start:]
                                         if s["side"] != "sell"]
+
+        # 普通卖点：现价自上而下穿越阻力线（上轨），不看中线距离。
+        # 独立于上面的中线卖点过滤，放在过滤之后执行，因此不受 SELL_NEAR_MID_PCT 影响。
+        # 每次穿越都报，kind=cross 按 bar 时间戳去重（同一根只报一次）。
+        if RESISTANCE_SELL_ENABLED and i > 0:
+            rp, r = resist[i - 1], resist[i]
+            if rp and r and close[i - 1] >= rp and c < r:
+                add("普通卖点", "sell", "cross",
+                    f"现价跌破阻力线（上轨 {_fmt(r, 3)}），" + base)
 
         out.append({"ts": b["ts"], "date": b["date"],
                     "hhmm": b["ts"][8:10] + ":" + b["ts"][10:12],

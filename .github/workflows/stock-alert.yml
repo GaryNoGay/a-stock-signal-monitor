@@ -139,6 +139,8 @@ jobs:
           # 灰度：默认隐藏「下单买入」（BB1~BB5 穿档），设 0 恢复；卖点贴近中线阈值默认 0.5（原 1.0）
           HIDE_ORDER_BUY: ${{ secrets.HIDE_ORDER_BUY }}
           SELL_NEAR_MID_PCT: ${{ secrets.SELL_NEAR_MID_PCT }}
+          # 选填：卖点分级。「普通卖点」=跌破阻力线(上轨)，默认开启走合并提醒；设 0 关闭
+          RESISTANCE_SELL_ENABLED: ${{ secrets.RESISTANCE_SELL_ENABLED }}
           # 选填：实时价修正默认开启（当前分钟用实时快照价贴近通达信）；设 0 关闭
           REALTIME_PRICE_FIX: ${{ secrets.REALTIME_PRICE_FIX }}
           # 选填：全市场日线选股，设 1 开启；仅在 PICKER_TIME（默认14:30）±3 分钟内执行
