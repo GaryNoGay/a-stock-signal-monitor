@@ -130,8 +130,10 @@ jobs:
           # 选填：分时指标信号默认开启；不建这两条 Secret 即用内置默认值
           SIGNAL_ENABLED: ${{ secrets.SIGNAL_ENABLED }}
           SIGNAL_CODES: ${{ secrets.SIGNAL_CODES }}
-          # 选填：默认 1=每条分时买卖信号单独发钉钉且优先推送；设 0 恢复全部合并
+          # 选填：默认 1=分时买卖信号走最高优先级通道先推送；设 0 恢复全部合并
           SIGNAL_SOLO_PUSH: ${{ secrets.SIGNAL_SOLO_PUSH }}
+          # 选填：默认 1=本轮最高优先级买卖提醒合并成一条钉钉；设 0 恢复逐条单独发
+          SIGNAL_SOLO_MERGE: ${{ secrets.SIGNAL_SOLO_MERGE }}
           SUPER_TRIPLE_FILTER: ${{ secrets.SUPER_TRIPLE_FILTER }}
           # 选填：五重过滤微调。趋势系数默认0.98（1.0=通达信严格、0=关闭）；放量倍数默认1.2
           TRIPLE_TREND_RATIO: ${{ secrets.TRIPLE_TREND_RATIO }}

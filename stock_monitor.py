@@ -6,7 +6,7 @@
 运行形态：单次执行（跑一遍就退出），由 GitHub Actions 定时触发
 依赖：仅 Python 3 标准库，无需 pip install，省 Actions 运行时长
 
-监控多路信号：分时买卖信号单独发钉钉（最高优先级、最先推送），
+监控多路信号：分时买卖信号合并发一条钉钉（最高优先级、最先推送），
 其余提醒仍合并成一条消息推送：
   1) 价格阈值：仅对 STOCK_RULES 里填了上限/下限的标的生效；当前 5 只股票
      价格阈值均留空，只盯分时信号（宙邦转债已于 2026-11-27 移除）。
@@ -32,8 +32,10 @@
   STOCK_RULES        选填  监控规则，JSON 或多行文本，格式见 load_rules()；
                            留空时使用 DEFAULT_RULES 的默认规则
   SIGNAL_ENABLED     选填  设为 0 时关闭分时指标信号（价格阈值仍照常监控）
-  SIGNAL_SOLO_PUSH   选填  默认 1：每条分时买/卖信号单独发一条钉钉、优先推送，
-                           不和其它提醒合并；设 0 恢复全部合并成一条
+  SIGNAL_SOLO_PUSH   选填  默认 1：分时买/卖信号走最高优先级通道、先于其它提醒推送；
+                           设 0 恢复全部合并成一条
+  SIGNAL_SOLO_MERGE  选填  默认 1：本轮所有最高优先级买卖信号合并成一条钉钉；
+                           设 0 恢复逐条单独发（旧行为）
   SIGNAL_CODES       选填  只对这些代码算分时信号，逗号分隔；留空=全部标的
   REALTIME_PRICE_FIX 选填  设为 0 关闭实时价修正（默认开启）：当前分钟用实时快照价
                            覆盖收盘价算指标，贴近通达信分时图；只改当前根、历史不动
@@ -331,6 +333,9 @@ SIGNAL_ENABLED = env("SIGNAL_ENABLED", "1") != "0"
 # 买卖信号单独推送（2026-12-08 新增，默认开）：每条分时买/卖信号各发一条钉钉，
 # 标题带【买卖提醒·最高优先级】，在其它合并告警之前推送；设 0 恢复旧合并模式。
 SIGNAL_SOLO_PUSH = env("SIGNAL_SOLO_PUSH", "1") != "0"
+# 2026-12-09：最高优先级买卖提醒合并成一条（本轮全部信号），避免多只票同时
+# 触发时连发多条刷屏。设 0 恢复逐条单独发；SIGNAL_SOLO_PUSH=0 时本开关无效。
+SIGNAL_SOLO_MERGE = env("SIGNAL_SOLO_MERGE", "1") != "0"
 SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
                if c.strip()}
 
@@ -2183,8 +2188,8 @@ def main():
             )
 
     # 分时买卖指标信号（与价格阈值并行；异常不能影响价格监控这条主线）
-    # 默认每条信号单独推送（SIGNAL_SOLO_PUSH=1），先在 sig_lines 里攒着，
-    # 等所有模块跑完后优先发送；其它告警仍合并成一条。
+    # 默认走最高优先级通道（SIGNAL_SOLO_PUSH=1），先在 sig_lines 里攒着，
+    # 等所有模块跑完后合并成一条优先发送；其它告警仍合并成一条。
     pending_cursors = {}
     sig_source = ""
     bars_cache = {}   # 分时信号已抓的分钟线，回传给盘中异动复用，零新增请求
@@ -2205,7 +2210,7 @@ def main():
                 k for k in (set(fired) - set(fired_before_signal))
                 if f"|sig|{NORMAL_SELL_NEW_NAME}|" not in k
             }
-            log(f"分时信号 {len(sig_lines)} 条将单独高优先级推送；"
+            log(f"分时信号 {len(sig_lines)} 条将{'合并为 1 条' if SIGNAL_SOLO_MERGE else '逐条'}高优先级推送；"
                 f"普通卖点 {len(normal_sell_lines)} 条并入合并提醒")
         else:
             hits.extend(sig_hits)
@@ -2316,21 +2321,33 @@ def main():
 
     now_text = f"{now:%Y-%m-%d %H:%M:%S} (UTC+8)"
 
-    # ① 买卖信号最高优先级：每条单独一条钉钉，先于其它合并提醒发出。
+    # ① 买卖信号最高优先级：本轮全部信号合并成一条钉钉，先于其它合并提醒发出。
     sig_title = f"【买卖提醒·最高优先级】{DINGTITLE}"
     sig_src = source + (f"＋{sig_source}" if sig_source else "")
     signal_ok = True
-    for line in sig_lines:
-        sig_text = (f"### {sig_title}\n\n"
-                    f"{line}\n\n"
-                    f"> 优先级：最高｜数据源：{sig_src}｜{now_text}")
-        # 钉钉关键词校验：HTML 注释隐藏携带，界面不可见
-        if KEYWORD and KEYWORD not in sig_text:
-            sig_text += f"\n\n<!-- {KEYWORD} -->"
-        if not send_dingtalk(sig_title, sig_text):
-            signal_ok = False
     if sig_lines:
-        log(f"买卖提醒 {len(sig_lines)} 条单独推送：{'成功' if signal_ok else '失败'}")
+        if SIGNAL_SOLO_MERGE:
+            # 合并模式（默认）：多条买卖信号放进同一条消息，标题/尾注各出现一次
+            sig_text = (f"### {sig_title}\n\n"
+                        + "\n".join(sig_lines)
+                        + f"\n\n> 优先级：最高｜共 {len(sig_lines)} 条｜数据源：{sig_src}｜{now_text}")
+            if KEYWORD and KEYWORD not in sig_text:
+                sig_text += f"\n\n<!-- {KEYWORD} -->"
+            signal_ok = send_dingtalk(sig_title, sig_text)
+            log(f"买卖提醒 {len(sig_lines)} 条合并为 1 条最高优先级推送："
+                f"{'成功' if signal_ok else '失败'}")
+        else:
+            # 逐条模式（旧行为，设 SIGNAL_SOLO_MERGE=0 恢复）
+            for line in sig_lines:
+                sig_text = (f"### {sig_title}\n\n"
+                            f"{line}\n\n"
+                            f"> 优先级：最高｜数据源：{sig_src}｜{now_text}")
+                if KEYWORD and KEYWORD not in sig_text:
+                    sig_text += f"\n\n<!-- {KEYWORD} -->"
+                if not send_dingtalk(sig_title, sig_text):
+                    signal_ok = False
+            log(f"买卖提醒 {len(sig_lines)} 条逐条单独推送："
+                f"{'成功' if signal_ok else '失败'}")
 
     # ② 其余提醒仍合并成一条：省钉钉额度，也避开 20 条/分钟限流。
     #    普通卖点（跌破阻力线）并入这里，不占单独钉钉、冲淡不了黄金卖点。
