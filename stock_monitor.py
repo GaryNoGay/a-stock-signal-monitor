@@ -36,6 +36,10 @@
                            设 0 恢复全部合并成一条
   SIGNAL_SOLO_MERGE  选填  默认 1：本轮所有最高优先级买卖信号合并成一条钉钉；
                            设 0 恢复逐条单独发（旧行为）
+  NORMAL_SIGNAL_SOLO 选填  默认 1：普通买卖点（普通买+跌破阻力线普通卖）合并成一条独立钉钉，
+                           不和板块/人气/概念混推；设 0 回退旧行为
+  REPORT_RUN        由定时触发传入 daily/weekly/monthly：收盘后生成当日/本周/本月买卖信号总结；
+                           留空=常规监控（默认）。REPORT_FORCE=1 无视窗口强制生成（测试用）
   SIGNAL_CODES       选填  只对这些代码算分时信号，逗号分隔；留空=全部标的
   REALTIME_PRICE_FIX 选填  设为 0 关闭实时价修正（默认开启）：当前分钟用实时快照价
                            覆盖收盘价算指标，贴近通达信分时图；只改当前根、历史不动
@@ -336,6 +340,16 @@ SIGNAL_SOLO_PUSH = env("SIGNAL_SOLO_PUSH", "1") != "0"
 # 2026-12-09：最高优先级买卖提醒合并成一条（本轮全部信号），避免多只票同时
 # 触发时连发多条刷屏。设 0 恢复逐条单独发；SIGNAL_SOLO_PUSH=0 时本开关无效。
 SIGNAL_SOLO_MERGE = env("SIGNAL_SOLO_MERGE", "1") != "0"
+# 普通买卖点独立通道（2026-12-09 新增，默认开）：普通买点（★买/准备买入/低吸买点/
+# 下单买入）+ 普通卖点（跌破阻力线）合并成一条独立钉钉，不和板块/人气/概念混推。
+# 设 0 回退旧行为（普通信号并回最高优先级/合并提醒）。
+NORMAL_SIGNAL_SOLO = env("NORMAL_SIGNAL_SOLO", "1") != "0"
+# 收盘总结报告：由 workflow_dispatch 的 report_run 参数触发（daily/weekly/monthly/auto）。
+# 当天所有买卖信号写入 state["signal_log"] 跨日保留，供 15:00 日报 / 周五 15:30 周报 /
+# 月末 15:00 月报读取汇总。REPORT_FORCE=1 无视窗口强制生成（测试用）。
+REPORT_RUN = env("REPORT_RUN", "").strip().lower()
+REPORT_FORCE = env("REPORT_FORCE", "0") == "1"
+SIGNAL_LOG_DAYS = _env_int("SIGNAL_LOG_DAYS", 45)   # 历史保留天数，够覆盖月报+跨月
 SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
                if c.strip()}
 
@@ -560,6 +574,7 @@ def load_state():
     auto = state.get("auto_watch")
     last_pick_date = state.get("last_pick_date")
     hot_prev = state.get("hot_prev")   # 上一轮热榜前N代码列表，判定「新冲进」用
+    signal_log = state.get("signal_log", [])  # 当日买卖信号明细，跨日/周/月保留供总结报告读取
     if state.get("date") != today:
         if state.get("date"):
             log(f"日期滚动 {state.get('date')} -> {today}，清空已触发记录与当日动态阈值")
@@ -580,6 +595,7 @@ def load_state():
             "sentiment_fired": {},         # 市场情绪当天已推等级（跨日作废）
             "sentiment_index_hist": {},    # 指数上一轮点位（算 5 分钟急跌，跨日作废）
             "sentiment_breadth_cache": {}, # 全市场宽度 TTL 缓存（跨日作废）
+            "signal_log": signal_log if isinstance(signal_log, list) else [],  # 买卖信号历史跨日保留
         }
     state.setdefault("date", today)
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
@@ -587,9 +603,14 @@ def load_state():
                 "sentiment_index_hist", "sentiment_breadth_cache"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
-    for key in ("hot_prev", "sector_top", "concept_top"):
+    for key in ("hot_prev", "sector_top", "concept_top", "signal_log"):
         if not isinstance(state.get(key), list):
             state[key] = []
+    # 历史只保留最近 N 天，避免 state 无限膨胀（保留足够覆盖月报）
+    if state["signal_log"]:
+        cutoff = (datetime.now(CST) - timedelta(days=SIGNAL_LOG_DAYS)).strftime("%Y-%m-%d")
+        state["signal_log"] = [x for x in state["signal_log"]
+                               if isinstance(x, dict) and x.get("date", "") >= cutoff]
     return state
 
 
@@ -768,14 +789,16 @@ def _count_tone(value, good_high, good_line, bad_line):
 
 
 def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=None,
-                      signals_out=None, normal_sell_out=None):
+                      signals_out=None, normal_sell_out=None, normal_buy_out=None):
     """回放 1 分钟 K 线，检测通达信分时买卖指标信号。
 
     bars_out 传入 dict 时，会把每只标的已抓的分钟线回填，供「盘中异动」复用，
     避免为急涨急跌/放量再发一次请求（零新增请求）。
-    signals_out 传入 list 时，每条买/黄金卖信号写进该列表（由 main 单独高优先级推送）。
-    normal_sell_out 传入 list 时，「普通卖点（跌破阻力线）」写进该列表走合并提醒；
-    不传则仍并入 signals_out/hits（旧行为）。
+    signals_out 传入 list 时，强信号（黄金/超强买点、黄金卖点）写进该列表（最高优先级推送）。
+    normal_sell_out 传入 list 时，「普通卖点（跌破阻力线）」写进该列表；
+    normal_buy_out 传入 list 时，普通买点（★买/准备买入/低吸买点等）写进该列表；
+    两者由 main 合并成一条「普通买卖点」独立钉钉。不传则仍并入 signals_out/hits（旧行为）。
+    每条触发信号同时追加一条明细到 state["signal_log"]，供收盘日/周/月总结读取。
     hits 返回其余信号（signals_out 不传时含全部）。
 
     返回 (hits 文本列表, 待提交的游标 dict, 数据源名)。
@@ -890,6 +913,19 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
                 fired[key] = bar["hhmm"]
                 picked.append((bar, s))
                 log(f"  -> 触发：{bar['hhmm']} {s['name']}｜{s['detail']}")
+                # 记录信号明细供收盘总结（去重键已保证同信号只记一次）
+                price = (prices or {}).get(code) or bar["close"]
+                state.setdefault("signal_log", []).append({
+                    "date": today_str,
+                    "hhmm": bar["hhmm"],
+                    "ts": bar["ts"],
+                    "code": code,
+                    "stock": r["name"],
+                    "side": s["side"],
+                    "signal": s["name"],
+                    "price": round(price, 3),
+                    "chg": (changes or {}).get(code),
+                })
 
         if not picked:
             continue
@@ -898,19 +934,32 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
         # 卖点分级：中线卖点→「黄金卖点」走单独高优先级；「普通卖点」(跌破阻力线)
         # 走 normal_sell_out（合并提醒），避免刷屏冲淡黄金卖点。
         target = signals_out if signals_out is not None else hits
-        # 先把本轮新信号按「是否普通卖点」拆成两组，保证同一轮里两类卖点不混在一条里
+        # 本轮新信号拆成三组，保证强/普通买卖点不混在一条里：
+        #   strong  最高优先级：黄金/超强买点、过中线过滤的卖点（展示为黄金卖点）
+        #   n_sell  普通卖点（跌破阻力线）
+        #   n_buy   普通买点（★买/准备买入/低吸买点等）
         buckets = []
         for side, label in (("buy", "买入"), ("sell", "卖出")):
-            normal = [(b, s) for b, s in picked
-                      if s["side"] == side and s["name"] == NORMAL_SELL_NEW_NAME]
-            other = [(b, s) for b, s in picked
-                     if s["side"] == side and s["name"] != NORMAL_SELL_NEW_NAME]
-            if other:
-                buckets.append((other, label, side, False))
-            if normal:
-                buckets.append((normal, label, side, True))
+            if side == "sell":
+                n_sell = [(b, s) for b, s in picked
+                          if s["side"] == "sell" and s["name"] == NORMAL_SELL_NEW_NAME]
+                other = [(b, s) for b, s in picked
+                         if s["side"] == "sell" and s["name"] != NORMAL_SELL_NEW_NAME]
+                if other:
+                    buckets.append((other, label, side, "strong", signals_out))
+                if n_sell:
+                    buckets.append((n_sell, label, side, "normal_sell", normal_sell_out))
+            else:
+                n_buy = [(b, s) for b, s in picked
+                         if s["side"] == "buy" and s["name"] in NORMAL_BUY_SIGNAL_NAMES]
+                other = [(b, s) for b, s in picked
+                         if s["side"] == "buy" and s["name"] not in NORMAL_BUY_SIGNAL_NAMES]
+                if other:
+                    buckets.append((other, label, side, "strong", signals_out))
+                if n_buy:
+                    buckets.append((n_buy, label, side, "normal_buy", normal_buy_out))
 
-        for group, label, side, is_normal in buckets:
+        for group, label, side, bucket_type, bucket_out in buckets:
             # 中线卖点展示层统一叫「黄金卖点」（内部仍按原名去重、detail 保留原类）
             shown_names = [GOLD_SELL_SIGNAL_NAME if (side == "sell" and s["name"] in MIDLINE_SELL_NAMES)
                            else s["name"] for _, s in group]
@@ -936,11 +985,9 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
                 + "、".join(fmt_signal_name(x) for x in names)
                 + f"｜现价 **{price:.3f}**（{chg_txt}）{tail}"
             )
-            # 普通卖点（跌破阻力线）走合并提醒，避免刷屏冲淡黄金卖点
-            if is_normal and normal_sell_out is not None:
-                normal_sell_out.append(line)
-            else:
-                target.append(line)
+            # 按通道分流：强信号→最高优先级；普通卖/买→独立通道；未接通道则回退 target
+            dest = bucket_out if bucket_out is not None else target
+            dest.append(line)
     return hits, pending, "/".join(dict.fromkeys(sources))
 
 
@@ -2089,9 +2136,111 @@ def run_picker(now, state):
 
 
 # SECTION: main
+def _signal_grade(rec):
+    """判断一条信号的强弱档：返回 '黄金' 或 '普通'。
+    强=超强/黄金买点、过中线过滤的卖点（展示为黄金卖点）；
+    普通=普通买点(★买/准备买入/低吸买点等)、跌破阻力线普通卖点。"""
+    side, name = rec.get("side"), rec.get("signal")
+    if side == "sell":
+        return "普通" if name == NORMAL_SELL_NEW_NAME else "黄金"
+    return "黄金" if name in STRONG_BUY_SIGNAL_NAMES else "普通"
+
+
+def _report_period_range(report_type, now):
+    """返回 (起始日期YYYY-MM-DD, 结束日期, 中文周期名)。"""
+    today = now.strftime("%Y-%m-%d")
+    if report_type == "weekly":
+        monday = (now - timedelta(days=now.weekday())).strftime("%Y-%m-%d")
+        return monday, today, "本周"
+    if report_type == "monthly":
+        first = now.replace(day=1).strftime("%Y-%m-%d")
+        return first, today, "本月"
+    return today, today, "当日"
+
+
+def run_report(report_type, now):
+    """收盘后生成当日/本周/本月买卖信号总结并推送钉钉。
+
+    从 state 的 signal_log 读取本周期明细，输出：逐条明细（时间/标的/方向/信号/价格/涨幅）
+    + 统计（总条数、买/卖、黄金/普通、按信号类型、按标的Top）。无信号也推送一条占位。
+    报告成功与否不影响 state（只读），失败时返回 1 便于日志排查。
+    """
+    from collections import Counter
+    state = load_state()
+    start, end, period_name = _report_period_range(report_type, now)
+    log(f"生成{period_name}买卖信号总结（{start} ~ {end}）")
+    records = [x for x in state.get("signal_log", [])
+               if isinstance(x, dict) and start <= x.get("date", "") <= end]
+    records.sort(key=lambda x: (x.get("date", ""), x.get("hhmm", "")))
+
+    type_label = {"daily": "每日", "weekly": "每周", "monthly": "每月"}.get(report_type, "买卖")
+    title = f"【{type_label}买卖信号总结】{DINGTITLE}"
+
+    if not records:
+        text = (f"### {title}\n\n"
+                f"{period_name}（{start} ~ {end}）无买卖信号触发。\n\n"
+                f"> 数据源：分时信号历史｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+        if KEYWORD and KEYWORD not in text:
+            text += f"\n\n<!-- {KEYWORD} -->"
+        ok = send_dingtalk(title, text)
+        log(f"{period_name}总结：无信号，推送{'成功' if ok else '失败'}")
+        return 0 if ok else 1
+
+    lines = [f"### {title}", ""]
+    lines.append(f"**{period_name}（{start} ~ {end}）共 {len(records)} 条买卖信号**")
+    lines.append("")
+
+    # 逐条明细
+    lines.append("#### 明细")
+    for x in records:
+        chg = x.get("chg")
+        chg_txt = f"{chg:+.2f}%" if isinstance(chg, (int, float)) else "--"
+        grade = _signal_grade(x)
+        side_txt = "买" if x.get("side") == "buy" else "卖"
+        lines.append(
+            f"- {x.get('hhmm', '--')} {fmt_stock(x.get('stock', '?'), x.get('code'))} "
+            f"{side_txt} {fmt_signal_name(x.get('signal', '?'))}（{grade}）"
+            f"｜**{x.get('price', 0):.3f}**（{chg_txt}）"
+        )
+    lines.append("")
+
+    # 统计
+    sides = Counter("买" if x.get("side") == "buy" else "卖" for x in records)
+    grades = Counter(_signal_grade(x) for x in records)
+    sigs = Counter(x.get("signal", "?") for x in records)
+    stocks = Counter(x.get("stock", "?") for x in records)
+    lines.append("#### 统计")
+    lines.append(
+        f"- 方向：买入 **{sides.get('买', 0)}** 条 / 卖出 **{sides.get('卖', 0)}** 条｜"
+        f"分级：黄金 **{grades.get('黄金', 0)}** / 普通 **{grades.get('普通', 0)}**"
+    )
+    lines.append("- 按信号：" + "、".join(f"{k} {v}" for k, v in sigs.most_common()))
+    lines.append("- 按标的：" + "、".join(f"{k} {v}" for k, v in stocks.most_common(8)))
+    lines.append("")
+    lines.append(f"> 数据源：分时信号历史（共 {len(records)} 条）｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+
+    text = "\n".join(lines)
+    if KEYWORD and KEYWORD not in text:
+        text += f"\n\n<!-- {KEYWORD} -->"
+    ok = send_dingtalk(title, text)
+    log(f"{period_name}总结 {len(records)} 条，推送{'成功' if ok else '失败'}")
+    return 0 if ok else 1
+
+
 def main():
     now = datetime.now(CST)
     log(f"===== 运行时间 {now:%Y-%m-%d %H:%M:%S} (UTC+8) =====")
+
+    # 收盘总结报告分支：由 cron-job 传 report_run=daily/weekly/monthly 触发，
+    # 只读 signal_log 生成总结，不跑常规盘中监控。
+    if REPORT_RUN in ("daily", "weekly", "monthly"):
+        # 月报 job 在每月 28-31 号都触发，这里只在「当天是当月最后一天」才真正出报告
+        if REPORT_RUN == "monthly" and not REPORT_FORCE:
+            import calendar
+            if now.day != calendar.monthrange(now.year, now.month)[1]:
+                log(f"今天 {now:%Y-%m-%d} 非月末，跳过月报（仅月末最后一天推送）")
+                return 0
+        return run_report(REPORT_RUN, now)
 
     rules = load_rules(RULES_RAW)
 
@@ -2193,25 +2342,31 @@ def main():
     pending_cursors = {}
     sig_source = ""
     bars_cache = {}   # 分时信号已抓的分钟线，回传给盘中异动复用，零新增请求
-    sig_lines = []
-    normal_sell_lines = []   # 普通卖点（跌破阻力线）：走合并提醒，不单独占一条钉钉
+    sig_lines = []            # 强信号（黄金/超强买卖点）→ 最高优先级
+    normal_sell_lines = []    # 普通卖点（跌破阻力线）
+    normal_buy_lines = []     # 普通买点（★买/准备买入/低吸买点等）
     signal_fired_keys = set()
+    normal_fired_keys = set()  # 普通买卖点的 fired 键，跟「普通买卖点」这条推送一起回滚
     fired_before_signal = dict(fired)
     try:
         sig_hits, pending_cursors, sig_source = check_tdx_signals(
             rules, state, now, prices, SNAPSHOT_CHANGES, bars_out=bars_cache,
             signals_out=sig_lines if SIGNAL_SOLO_PUSH else None,
-            normal_sell_out=normal_sell_lines)
+            normal_sell_out=normal_sell_lines if NORMAL_SIGNAL_SOLO else None,
+            normal_buy_out=normal_buy_lines if NORMAL_SIGNAL_SOLO else None)
         if SIGNAL_SOLO_PUSH:
-            # 只记录信号这一段时间新增的 fired 键，便于分开提交/回滚。
-            # 普通卖点并入合并提醒，其 fired 键要跟合并推送一起回滚，故从
-            # signal_fired_keys 里排除（落到提交逻辑的 other_ok 分支）。
-            signal_fired_keys = {
-                k for k in (set(fired) - set(fired_before_signal))
-                if f"|sig|{NORMAL_SELL_NEW_NAME}|" not in k
-            }
+            # 只记录信号这一段时间新增的 fired 键，按通道分组便于分开提交/回滚。
+            # 普通买/卖点的 fired 键归 normal_fired_keys，跟「普通买卖点」推送走同一边。
+            normal_names = set(NORMAL_BUY_SIGNAL_NAMES) | {NORMAL_SELL_NEW_NAME}
+            for k in set(fired) - set(fired_before_signal):
+                if any(f"|sig|{nm}|" in k for nm in normal_names):
+                    normal_fired_keys.add(k)
+                else:
+                    signal_fired_keys.add(k)
+            normal_lines = normal_sell_lines + normal_buy_lines
             log(f"分时信号 {len(sig_lines)} 条将{'合并为 1 条' if SIGNAL_SOLO_MERGE else '逐条'}高优先级推送；"
-                f"普通卖点 {len(normal_sell_lines)} 条并入合并提醒")
+                f"普通买卖点 {len(normal_lines)} 条"
+                f"{'独立推送' if NORMAL_SIGNAL_SOLO else '并入合并提醒'}")
         else:
             hits.extend(sig_hits)
     except Exception as e:
@@ -2219,7 +2374,9 @@ def main():
         pending_cursors = {}
         sig_lines = []
         normal_sell_lines = []
+        normal_buy_lines = []
         signal_fired_keys = set()
+        normal_fired_keys = set()
         state["fired"] = fired_before  # 避免留下「已标记却没推送」的半个状态
 
     # 个股盘中异动：5分钟急涨急跌 + 放量异动（复用上面的分钟线与行情快照）
@@ -2301,7 +2458,8 @@ def main():
     else:
         log(f"本轮跳过市场情绪（每 {SENTIMENT_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
 
-    if not hits and not sig_lines:
+    normal_lines = normal_sell_lines + normal_buy_lines
+    if not hits and not sig_lines and not normal_lines:
         log("本轮无触发条件")
         state["sig_cursor"].update(pending_cursors)
         if hot_snapshot:
@@ -2349,14 +2507,28 @@ def main():
             log(f"买卖提醒 {len(sig_lines)} 条逐条单独推送："
                 f"{'成功' if signal_ok else '失败'}")
 
-    # ② 其余提醒仍合并成一条：省钉钉额度，也避开 20 条/分钟限流。
-    #    普通卖点（跌破阻力线）并入这里，不占单独钉钉、冲淡不了黄金卖点。
-    if normal_sell_lines:
-        hits = [fmt_type("普通卖点·跌破阻力线")] + normal_sell_lines + hits
+    # ② 普通买卖点（普通买+跌破阻力线普通卖）合并成一条独立钉钉，
+    #    不和板块/人气/概念混推。可由 NORMAL_SIGNAL_SOLO=0 回退并入合并提醒。
+    normal_ok = True
+    if normal_lines and NORMAL_SIGNAL_SOLO:
+        normal_title = f"【普通买卖点】{DINGTITLE}"
+        normal_text = (f"### {normal_title}\n\n"
+                       + "\n".join(normal_lines)
+                       + f"\n\n> 数据源：{sig_src}｜{now_text}")
+        if KEYWORD and KEYWORD not in normal_text:
+            normal_text += f"\n\n<!-- {KEYWORD} -->"
+        normal_ok = send_dingtalk(normal_title, normal_text)
+        log(f"普通买卖点 {len(normal_lines)} 条合并独立推送："
+            f"{'成功' if normal_ok else '失败'}")
+    elif normal_lines:
+        # 回退模式：普通信号并回合并提醒
+        hits = [fmt_type("普通买卖点")] + normal_lines + hits
+
+    # ③ 其余提醒仍合并成一条：省钉钉额度，也避开 20 条/分钟限流。
     other_ok = True
     if hits:
         src_parts = [source]
-        if sig_source and (not SIGNAL_SOLO_PUSH or normal_sell_lines):
+        if sig_source and (not SIGNAL_SOLO_PUSH or normal_lines):
             src_parts.append(sig_source)
         for extra in (move_source, level_source, picker_source, auction_source,
                       hot_source, sector_source, concept_source, sentiment_source):
@@ -2388,10 +2560,14 @@ def main():
         if k in signal_fired_keys:
             if signal_ok:
                 keep[k] = v
+        elif k in normal_fired_keys:
+            # 普通买卖点的去重键跟着「普通买卖点」这条推送成功与否提交
+            if normal_ok:
+                keep[k] = v
         elif other_ok:
             keep[k] = v
     state["fired"] = keep
-    if signal_ok and (SIGNAL_SOLO_PUSH or other_ok):
+    if signal_ok and normal_ok and (SIGNAL_SOLO_PUSH or other_ok):
         state["sig_cursor"].update(pending_cursors)
     elif pending_cursors:
         log("分时信号游标保持不动，下一轮将重新检查并重推")
@@ -2414,7 +2590,9 @@ def main():
         log("其它提醒推送失败，已回滚对应触发状态，下一轮将重试")
     if sig_lines and not signal_ok:
         log("买卖提醒推送失败，已回滚本轮信号去重与游标，下一轮将重推")
-    if (not signal_ok or not other_ok) and not WEBHOOK:
+    if normal_lines and not normal_ok:
+        log("普通买卖点推送失败，已回滚其去重键与游标，下一轮将重推")
+    if (not signal_ok or not normal_ok or not other_ok) and not WEBHOOK:
         log("未配置 Webhook，已回滚触发状态（配置后下一轮会重新提醒）")
     save_state(state)
     return 0

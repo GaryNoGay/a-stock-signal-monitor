@@ -79,6 +79,16 @@ on:
         options:
           - 'false'
           - 'true'
+      report_run:
+        description: '收盘总结报告：daily=当日/weekly=本周/monthly=本月买卖信号总结（由 cron-job 定时触发）'
+        required: false
+        default: ''
+        type: choice
+        options:
+          - ''
+          - 'daily'
+          - 'weekly'
+          - 'monthly'
 
 permissions:
   contents: read
@@ -134,7 +144,10 @@ jobs:
           SIGNAL_SOLO_PUSH: ${{ secrets.SIGNAL_SOLO_PUSH }}
           # 选填：默认 1=本轮最高优先级买卖提醒合并成一条钉钉；设 0 恢复逐条单独发
           SIGNAL_SOLO_MERGE: ${{ secrets.SIGNAL_SOLO_MERGE }}
+          # 选填：默认 1=普通买卖点(普通买+跌破阻力线普通卖)合并成一条独立钉钉，不和板块/人气/概念混推；设 0 回退
+          NORMAL_SIGNAL_SOLO: ${{ secrets.NORMAL_SIGNAL_SOLO }}
           SUPER_TRIPLE_FILTER: ${{ secrets.SUPER_TRIPLE_FILTER }}
+          # 选填：五重过滤微调。趋势系数默认0.98（1.0=通达信严格、0=关闭）；放量倍数默认1.2
           TRIPLE_TREND_RATIO: ${{ secrets.TRIPLE_TREND_RATIO }}
           TRIPLE_VOL_RATIO: ${{ secrets.TRIPLE_VOL_RATIO }}
           # 灰度：默认隐藏「下单买入」（BB1~BB5 穿档），设 0 恢复；卖点贴近中线阈值默认 0.5（原 1.0）
@@ -240,6 +253,9 @@ jobs:
           MOVE_FORCE: ${{ secrets.MOVE_FORCE }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
+          # 收盘总结报告（由 cron-job 传 report_run 触发；报告分支不依赖交易时段）
+          REPORT_RUN: ${{ github.event.inputs.report_run || '' }}
+          SIGNAL_LOG_DAYS: ${{ secrets.SIGNAL_LOG_DAYS }}
         run: python3 stock_monitor.py
 
       - name: 保存本轮触发状态
