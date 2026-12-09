@@ -666,7 +666,8 @@ def send_dingtalk(title, markdown_text):
 # SECTION: tdx signal
 # 信号着色：方向用红/绿区分，强弱用深浅区分，全部加粗。
 # 与 tdx_signal.py 里的 10 类信号名保持一致；钉钉 markdown 支持 <font> + ** 加粗。
-# 深红 #C00000 / 浅红 #FF6666；深绿 #008000 / 浅绿 #66CC66。
+# 买入=红色系（黄金买点洋红 #C000C0 / 超强深红 #C00000 / 普通浅红 #FF6666）；
+# 卖出=绿色系（黄金卖点深绿 #008000 / 超强深绿 #008000 / 普通浅绿 #66CC66）。
 NORMAL_BUY_SIGNAL_NAMES = ("★买", "下单买入", "准备买入", "低吸买点")
 # 黄金买点：通达信 COLORMAGENTA（洋红），比超强买点更稀有，单列并着色
 STRONG_BUY_SIGNAL_NAMES = ("超强买点", "黄金买点")
@@ -718,8 +719,8 @@ def fmt_signal_name(name):
     if name in NORMAL_SELL_SIGNAL_NAMES:
         return f'**<font color=#66CC66>{name}</font>**'
     if name in (GOLD_SELL_SIGNAL_NAME,):
-        # 黄金卖点：与黄金买点同档，洋红加粗（比超强卖点更醒目）
-        return f'**<font color=#C000C0>{name}</font>**'
+        # 黄金卖点：卖出用绿色系，深绿加粗（与超强卖点同档，遵循 A 股红涨绿跌）
+        return f'**<font color=#008000>{name}</font>**'
     if name in (NORMAL_SELL_NEW_NAME,):
         # 普通卖点：浅绿加粗（跌破阻力线，低优先级合并提醒）
         return f'**<font color=#66CC66>{name}</font>**'
