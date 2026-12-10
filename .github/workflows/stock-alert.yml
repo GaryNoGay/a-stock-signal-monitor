@@ -117,7 +117,10 @@ jobs:
         with:
           python-version: '3.12'
 
-      # 脚本只用标准库，不需要 pip install，省下十几秒运行时长
+      # 常规监控只用标准库、零 pip install，省十几秒；仅收盘报告需要 Pillow 渲染表格图片
+      - name: 安装报告图片依赖（仅日报/周报/月报）
+        if: ${{ github.event.inputs.report_run == 'daily' || github.event.inputs.report_run == 'weekly' || github.event.inputs.report_run == 'monthly' }}
+        run: python3 -m pip install --quiet Pillow
 
       - name: 恢复上一轮的触发状态
         uses: actions/cache/restore@v4
@@ -265,6 +268,12 @@ jobs:
           REPORT_MARKET_ANALYSIS: ${{ secrets.REPORT_MARKET_ANALYSIS }}
           REPORT_SHOW_DETAIL: ${{ secrets.REPORT_SHOW_DETAIL }}
           REPORT_CLOSE_DAYS: ${{ secrets.REPORT_CLOSE_DAYS }}
+          # 报告图片：渲染表格 PNG 传到公开仓库，钉钉 markdown 用 ![](url) 内嵌。
+          # 需配 REPORT_IMAGE_TOKEN（有公开仓库写权限的 PAT）；设 REPORT_IMAGE_ENABLED=0 关图片只用文字。
+          REPORT_IMAGE_ENABLED: ${{ secrets.REPORT_IMAGE_ENABLED }}
+          REPORT_IMAGE_TOKEN: ${{ secrets.REPORT_IMAGE_TOKEN }}
+          REPORT_IMAGE_REPO: ${{ secrets.REPORT_IMAGE_REPO }}
+          REPORT_IMAGE_BRANCH: ${{ secrets.REPORT_IMAGE_BRANCH }}
         run: python3 stock_monitor.py
 
       - name: 保存本轮触发状态

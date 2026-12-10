@@ -389,6 +389,12 @@ REPORT_MARKET_ANALYSIS = env("REPORT_MARKET_ANALYSIS", "1") != "0"
 # REPORT_DETAIL_MAX 限制最多展示的明细条数（取最近 N 条，统计仍用全量）；设 0 不限制。
 REPORT_CHUNK_BYTES = _env_int("REPORT_CHUNK_BYTES", 14000)
 REPORT_DETAIL_MAX = _env_int("REPORT_DETAIL_MAX", 500)
+# 报告图片（2026-12-10）：把总结渲染成表格化 PNG 传到公开仓库，钉钉 markdown 用 ![](url) 内嵌。
+# 钉钉 webhook 不支持 image 消息，只能靠外链图片；渲染/上传失败会自动降级回原来的文字表格消息。
+# REPORT_IMAGE_ENABLED=0 关闭图片、只用文字；REPORT_IMAGE_REPO 为可写公开仓库（需配 REPORT_IMAGE_TOKEN Secret）。
+REPORT_IMAGE_ENABLED = env("REPORT_IMAGE_ENABLED", "1") != "0"
+REPORT_IMAGE_REPO = env("REPORT_IMAGE_REPO", "GaryNoGay/zouguowei").strip()
+REPORT_IMAGE_BRANCH = env("REPORT_IMAGE_BRANCH", "master").strip() or "master"
 SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
                if c.strip()}
 
@@ -2575,6 +2581,166 @@ def _advice_table_lines(stats):
     return ["**━━━ 优化建议 ━━━**"] + ["> " + s.lstrip("- ") for s in _advice_lines(stats)[1:]]
 
 
+def _cell(t, c="gray", b=False):
+    """图片表格单元格：t=文本 c=颜色键 b=加粗。"""
+    return {"t": str(t), "c": c, "b": bool(b)}
+
+
+def _rate_color(v):
+    """胜率配色：≥60% 红(好)、<45% 绿(差)、中间灰。站不上A股红涨绿跌语义。"""
+    n = _rate_num(v)
+    if n is None:
+        return "gray"
+    return "red" if n >= 60 else "green" if n < 45 else "gray"
+
+
+def _build_report_payload(report_type, now, start, end, period_name, records,
+                          sides, grades, sigs, stocks, stats, ctx, title):
+    """把报告统计翻译成 report_image 的 payload 结构。"""
+    payload = {
+        "title": title,
+        "subtitle": (f"{period_name}（{start} ~ {end}）｜共 {len(records)} 条信号"
+                     f"｜涉及 {len(stocks)} 只标的"),
+        "sections": [],
+        "footer": (f"数据源：分时信号历史{' + 腾讯指数日K' if ctx else ''}"
+                   f"（共 {len(records)} 条）｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)"),
+    }
+    secs = payload["sections"]
+    # 信号分布
+    secs.append({"kind": "table", "title": "信号分布", "cols": 4, "rows": [
+        [_cell("买入"), _cell(sides.get("买", 0), "red", True),
+         _cell("卖出"), _cell(sides.get("卖", 0), "green", True)],
+        [_cell("黄金级"), _cell(grades.get("黄金", 0), "red", True),
+         _cell("普通级"), _cell(grades.get("普通", 0), "gray", True)],
+    ]})
+    # 成功率
+    if stats:
+        t = stats["total"]
+        rate, denom = _success_rate(t)
+        flat_txt = f" / 持平 {t['flat']}" if t["flat"] else ""
+        rows = [[_cell("整体", "gray", True),
+                 _cell(f"{rate}（成功 {t['ok']} / 失败 {t['bad']}{flat_txt}）",
+                       _rate_color(t), True)]]
+        if denom > 0:
+            for label, b in (("买入", stats["side"]["买"]), ("卖出", stats["side"]["卖"]),
+                             ("黄金级", stats["grade"]["黄金"]), ("普通级", stats["grade"]["普通"])):
+                rows.append([_cell(label), _cell(_success_rate(b)[0], _rate_color(b))])
+        secs.append({"kind": "table", "title": "成功率（收盘价 vs 信号价）", "cols": 2, "rows": rows})
+        # 按信号类型（每 3 组一行，4 列：名/率/名/率/名/率 实为6列，用 cols=3 每组两格）
+        sig_sorted = [(k, v) for k, v in stats["signal"].items()
+                      if v["ok"] + v["bad"] + v["flat"] > 0]
+        sig_sorted.sort(key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"], reverse=True)
+        if sig_sorted:
+            sig_rows = []
+            for i in range(0, min(len(sig_sorted), 12), 3):
+                group = sig_sorted[i:i + 3]
+                row = []
+                for k, v in group:
+                    col = "red" if "买" in k else "green" if "卖" in k else "gray"
+                    row += [_cell(k, col),
+                            _cell(f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})",
+                                  _rate_color(v))]
+                sig_rows.append(row)
+            secs.append({"kind": "table", "title": "按信号类型（成功率/次数）",
+                         "cols": 6, "rows": sig_rows})
+        # 周报/月报：按标的
+        if report_type in ("weekly", "monthly"):
+            st_sorted = sorted(stats["stock"].items(),
+                               key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"],
+                               reverse=True)
+            st_rows = []
+            for i in range(0, min(len(st_sorted), 12), 3):
+                group = st_sorted[i:i + 3]
+                row = []
+                for k, v in group:
+                    row += [_cell(k), _cell(f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})",
+                                            _rate_color(v))]
+                st_rows.append(row)
+            if st_rows:
+                secs.append({"kind": "table", "title": "按标的（成功率/次数）",
+                             "cols": 6, "rows": st_rows})
+        # 周报优化建议
+        if report_type == "weekly":
+            adv = [s.lstrip("- ") for s in _advice_lines(stats)[1:]]
+            if adv:
+                secs.append({"kind": "note", "title": "优化建议", "lines": adv})
+    # 大盘情绪与走势（周报/月报）
+    if ctx:
+        b = ctx.get("breadth")
+        level = {"": "平稳偏暖", "yellow": "偏弱（黄灯）", "red": "低迷（红灯）"}.get(
+            ctx.get("level", ""), "--")
+        rows = [[_cell("情绪等级"), _cell(level, "red" if not ctx.get("level") else "green", True)]]
+        if b:
+            rows.append([_cell("涨跌家数"),
+                         _cell(f"{b['up']} ↑ / {b['down']} ↓", "red" if b["up"] >= b["down"] else "green")])
+            rows.append([_cell("涨停/跌停"), _cell(f"{b['limit_up']} / {b['limit_down']}")])
+        for x in (ctx.get("indexes") or []):
+            rows.append([_cell(x["name"]),
+                         _cell(f"{x['last']:.0f}  {x['chg']:+.2f}%",
+                               "red" if x["chg"] >= 0 else "green")])
+        secs.append({"kind": "table", "title": "大盘情绪与走势", "cols": 2, "rows": rows})
+        note_lines = []
+        idxs = ctx.get("indexes") or []
+        if idxs:
+            avg = sum(x["chg"] for x in idxs) / len(idxs)
+            tone = ("指数明显走强" if avg >= 3 else "指数震荡上行" if avg >= 0.5 else
+                    "指数窄幅震荡" if avg > -0.5 else "指数震荡回落" if avg > -3 else "指数明显走弱")
+            note_lines.append(f"研判：{tone}（主要指数平均 {avg:+.2f}%）")
+        if stats:
+            rate = _rate_num(stats["total"])
+            avg = sum(x["chg"] for x in idxs) / len(idxs) if idxs else 0
+            if rate is not None:
+                if avg >= 0.5 and rate < 50:
+                    note_lines.append("大盘偏强但信号胜率偏低，建议复核信号质量，别把普涨当成信号有效。")
+                elif avg <= -0.5 and rate >= 60:
+                    note_lines.append("大盘走弱环境下信号仍保持较高胜率，策略抗跌性较好。")
+                elif avg >= 0.5 and rate >= 55:
+                    note_lines.append("信号胜率与大盘走强形成共振，表现符合预期。")
+                elif avg <= -0.5 and rate < 45:
+                    note_lines.append("大盘走弱叠加信号胜率偏低，建议减少操作、等待企稳。")
+                else:
+                    note_lines.append("大盘震荡，信号表现中性，维持现有参数观察。")
+        if note_lines:
+            secs.append({"kind": "note", "title": "研判与关联", "lines": note_lines})
+    return payload
+
+
+def _push_report_image(title, payload, report_type, now):
+    """生成图片→上传公开仓库→发 ![](url) markdown；任何失败返回 False 走文字降级。"""
+    if not REPORT_IMAGE_ENABLED:
+        return False
+    token = env("REPORT_IMAGE_TOKEN", "")
+    if not token:
+        log("报告图片跳过：未配 REPORT_IMAGE_TOKEN（在 workflow 加此 Secret 即可启用）")
+        return False
+    try:
+        import report_image
+    except Exception as e:
+        log(f"报告图片跳过：report_image 模块不可用（{e}）")
+        return False
+    try:
+        png = report_image.render_report_png(payload)
+    except Exception as e:
+        log(f"报告图片渲染失败（降级文字）：{e}")
+        return False
+    date_tag = now.strftime("%Y-%m-%d")
+    fname = f"{report_type}_{date_tag}_{now.strftime('%H%M')}.png"
+    raw_url, err = report_image.upload_png(png, fname, token, REPORT_IMAGE_REPO, REPORT_IMAGE_BRANCH)
+    if err or not raw_url:
+        log(f"报告图片上传失败（降级文字）：{err}")
+        return False
+    # 图片 markdown：标题 + 摘要 + 图片（数据都在图里，不再附完整文字表格避免超 20KB）
+    brief = payload.get("subtitle", "")
+    text = (f"### {title}\n\n{brief}\n\n"
+            f"![]({raw_url})\n\n"
+            f"> 表格图片如手机端不显示，点图片查看大图；完整数据以图片为准。")
+    if KEYWORD and KEYWORD not in text:
+        text += f"\n\n<!-- {KEYWORD} -->"
+    ok = send_dingtalk(title, text)
+    log(f"{report_type} 报告图片推送{'成功' if ok else '失败'}：{raw_url}")
+    return ok
+
+
 def run_report(report_type, now):
     """收盘后生成当日/本周/本月买卖信号总结并推送钉钉。
 
@@ -2639,10 +2805,13 @@ def run_report(report_type, now):
                                       ("涉及标的", f"{len(stocks)} 只")])
         if stats:
             lines += [""] + _success_table_lines(stats, with_stock=(report_type != "daily"))
-        if report_type in ("weekly", "monthly") and REPORT_MARKET_ANALYSIS and stats:
+        # 大盘数据只取一次，文字版和图片版共用（原先两次请求让周报慢约45秒）
+        ctx_for_image = None
+        if report_type in ("weekly", "monthly") and REPORT_MARKET_ANALYSIS:
             try:
-                ctx = _market_context(start, end, now)
-                lines += [""] + _market_lines(ctx, stats, period_name)
+                ctx_for_image = _market_context(start, end, now)
+                if stats:
+                    lines += [""] + _market_lines(ctx_for_image, stats, period_name)
             except Exception as e:
                 log(f"大盘分析失败（不影响报告主体）：{e}")
         if report_type == "weekly" and stats:
@@ -2652,10 +2821,20 @@ def run_report(report_type, now):
         text = "\n".join(lines)
         if KEYWORD and KEYWORD not in text:
             text += f"\n\n<!-- {KEYWORD} -->"
-        ok = send_dingtalk(title, text)
-        log(f"{period_name}总结 {len(records)} 条（统计+成功率"
-            f"{'+优化建议' if report_type == 'weekly' and stats else ''}）"
-            f"推送{'成功' if ok else '失败'}")
+        # 优先发表格图片（钉钉 markdown 内嵌外链图片），失败自动降级回文字表格
+        ok = False
+        if REPORT_IMAGE_ENABLED:
+            payload = _build_report_payload(report_type, now, start, end, period_name,
+                                            records, sides, grades, sigs, stocks,
+                                            stats, ctx_for_image, title)
+            ok = _push_report_image(title, payload, report_type, now)
+        if not ok:
+            ok = send_dingtalk(title, text)
+            log(f"{period_name}总结 {len(records)} 条（文字表格"
+                f"{'+优化建议' if report_type == 'weekly' and stats else ''}）"
+                f"推送{'成功' if ok else '失败'}")
+        else:
+            log(f"{period_name}总结 {len(records)} 条（表格图片）推送成功")
         return 0 if ok else 1
 
     # 回退：逐条明细分页（REPORT_SHOW_DETAIL=1）
