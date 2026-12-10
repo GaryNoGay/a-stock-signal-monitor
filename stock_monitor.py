@@ -2502,6 +2502,8 @@ def _market_lines(ctx, stats, period_name):
     if b:
         pairs += [("涨跌家数", f"{b['up']}↑ / {b['down']}↓"),
                   ("涨停/跌停", f"{b['limit_up']} / {b['limit_down']}")]
+    else:
+        pairs.append(("市场宽度", "暂不可用（指数仍可判定）"))
     lines += _section("大盘情绪（最新交易日）", pairs)
 
     idxs = ctx.get("indexes") or []
@@ -2525,10 +2527,14 @@ def _market_lines(ctx, stats, period_name):
         note = "大盘偏强但信号胜率偏低，建议复核信号质量，别把普涨当成信号有效。"
     elif avg <= -0.5 and rate >= 60:
         note = "大盘走弱环境下信号仍保持较高胜率，策略抗跌性较好。"
-    elif avg >= 0.5 and rate >= 60:
+    elif avg >= 0.5 and rate >= 55:
         note = "信号胜率与大盘走强形成共振，表现符合预期。"
-    elif avg <= -0.5 and rate < 50:
+    elif avg >= 0.5:
+        note = "大盘偏强，信号胜率中等，可继续观察但暂不加大操作。"
+    elif avg <= -0.5 and rate < 45:
         note = "大盘走弱叠加信号胜率偏低，建议减少操作、等待企稳。"
+    elif avg <= -0.5:
+        note = "大盘走弱但信号胜率尚可，注意控制仓位与节奏。"
     else:
         note = "大盘震荡，信号表现中性，维持现有参数观察。"
     lines.append(f"> 关联：{note}")
