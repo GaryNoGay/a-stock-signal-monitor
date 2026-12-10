@@ -375,6 +375,11 @@ MENTION_TEXT_ONLY_MOBILE = env("MENTION_TEXT_ONLY_MOBILE", "1") != "0"
 REPORT_RUN = env("REPORT_RUN", "").strip().lower()
 REPORT_FORCE = env("REPORT_FORCE", "0") == "1"
 SIGNAL_LOG_DAYS = _env_int("SIGNAL_LOG_DAYS", 45)   # 历史保留天数，够覆盖月报+跨月
+# 报告分页：钉钉 markdown 单条消息体上限约 20KB，信号多时明细塞一条会被拒（errcode 460101）。
+# 明细按字节切成多页发送，每页带页码；统计基于全量记录，只在最后一页附。
+# REPORT_DETAIL_MAX 限制最多展示的明细条数（取最近 N 条，统计仍用全量）；设 0 不限制。
+REPORT_CHUNK_BYTES = _env_int("REPORT_CHUNK_BYTES", 14000)
+REPORT_DETAIL_MAX = _env_int("REPORT_DETAIL_MAX", 500)
 SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
                if c.strip()}
 
@@ -2217,6 +2222,22 @@ def _report_period_range(report_type, now):
     return today, today, "当日"
 
 
+def _chunk_report_lines(lines, max_bytes):
+    """按 UTF-8 字节把报告明细行切成多页，单页不超过 max_bytes 字节。
+    单行自身超限时单独成页，避免把整页撑爆。"""
+    pages, cur, size = [], [], 0
+    for line in lines:
+        b = len(line.encode("utf-8")) + 1
+        if cur and size + b > max_bytes:
+            pages.append(cur)
+            cur, size = [], 0
+        cur.append(line)
+        size += b
+    if cur:
+        pages.append(cur)
+    return pages
+
+
 def run_report(report_type, now):
     """收盘后生成当日/本周/本月买卖信号总结并推送钉钉。
 
@@ -2245,45 +2266,57 @@ def run_report(report_type, now):
         log(f"{period_name}总结：无信号，推送{'成功' if ok else '失败'}")
         return 0 if ok else 1
 
-    lines = [f"### {title}", ""]
-    lines.append(f"**{period_name}（{start} ~ {end}）共 {len(records)} 条买卖信号**")
-    lines.append("")
+    header_lines = [f"### {title}", "",
+                    f"**{period_name}（{start} ~ {end}）共 {len(records)} 条买卖信号**", ""]
 
-    # 逐条明细
-    lines.append("#### 明细")
-    for x in records:
+    # 逐条明细（超上限时只展示最近 N 条，统计仍用全量）
+    detail_records = records[-REPORT_DETAIL_MAX:] if REPORT_DETAIL_MAX > 0 else records
+    detail_lines = []
+    for x in detail_records:
         chg = x.get("chg")
         chg_txt = f"{chg:+.2f}%" if isinstance(chg, (int, float)) else "--"
         grade = _signal_grade(x)
         side_txt = "买" if x.get("side") == "buy" else "卖"
-        lines.append(
+        detail_lines.append(
             f"- {x.get('hhmm', '--')} {fmt_stock(x.get('stock', '?'), x.get('code'))} "
             f"{side_txt} {fmt_signal_name(x.get('signal', '?'))}（{grade}）"
             f"｜**{x.get('price', 0):.3f}**（{chg_txt}）"
         )
-    lines.append("")
 
-    # 统计
+    # 统计（基于全量记录，只在最后一页附）
     sides = Counter("买" if x.get("side") == "buy" else "卖" for x in records)
     grades = Counter(_signal_grade(x) for x in records)
     sigs = Counter(x.get("signal", "?") for x in records)
     stocks = Counter(x.get("stock", "?") for x in records)
-    lines.append("#### 统计")
-    lines.append(
-        f"- 方向：买入 **{sides.get('买', 0)}** 条 / 卖出 **{sides.get('卖', 0)}** 条｜"
-        f"分级：黄金 **{grades.get('黄金', 0)}** / 普通 **{grades.get('普通', 0)}**"
-    )
-    lines.append("- 按信号：" + "、".join(f"{k} {v}" for k, v in sigs.most_common()))
-    lines.append("- 按标的：" + "、".join(f"{k} {v}" for k, v in stocks.most_common(8)))
-    lines.append("")
-    lines.append(f"> 数据源：分时信号历史（共 {len(records)} 条）｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+    stats_lines = ["#### 统计",
+                   f"- 方向：买入 **{sides.get('买', 0)}** 条 / 卖出 **{sides.get('卖', 0)}** 条｜"
+                   f"分级：黄金 **{grades.get('黄金', 0)}** / 普通 **{grades.get('普通', 0)}**",
+                   "- 按信号：" + "、".join(f"{k} {v}" for k, v in sigs.most_common()),
+                   "- 按标的：" + "、".join(f"{k} {v}" for k, v in stocks.most_common(8))]
 
-    text = "\n".join(lines)
-    if KEYWORD and KEYWORD not in text:
-        text += f"\n\n<!-- {KEYWORD} -->"
-    ok = send_dingtalk(title, text)
-    log(f"{period_name}总结 {len(records)} 条，推送{'成功' if ok else '失败'}")
-    return 0 if ok else 1
+    pages = _chunk_report_lines(detail_lines, REPORT_CHUNK_BYTES) or [[]]
+    total_pages = len(pages)
+    all_ok = True
+    for idx, page in enumerate(pages, 1):
+        part = list(header_lines)
+        part.append("#### 明细" + (f"（第 {idx}/{total_pages} 页）" if total_pages > 1 else ""))
+        part.extend(page)
+        if len(detail_records) < len(records):
+            part.append(f"> 明细仅展示最近 {len(detail_records)} 条，共 {len(records)} 条（统计为全量）")
+        if idx == total_pages:
+            part.append("")
+            part.extend(stats_lines)
+        part.append(f"> 数据源：分时信号历史（共 {len(records)} 条）"
+                    f"｜第 {idx}/{total_pages} 页｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+        text = "\n".join(part)
+        if KEYWORD and KEYWORD not in text:
+            text += f"\n\n<!-- {KEYWORD} -->"
+        page_title = title if total_pages == 1 else f"{title}（{idx}/{total_pages}）"
+        if not send_dingtalk(page_title, text):
+            all_ok = False
+    log(f"{period_name}总结 {len(records)} 条，分 {total_pages} 页推送"
+        f"{'成功' if all_ok else '失败'}")
+    return 0 if all_ok else 1
 
 
 def main():
