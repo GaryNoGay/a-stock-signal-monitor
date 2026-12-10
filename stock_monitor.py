@@ -344,6 +344,18 @@ SIGNAL_SOLO_MERGE = env("SIGNAL_SOLO_MERGE", "1") != "0"
 # 下单买入）+ 普通卖点（跌破阻力线）合并成一条独立钉钉，不和板块/人气/概念混推。
 # 设 0 回退旧行为（普通信号并回最高优先级/合并提醒）。
 NORMAL_SIGNAL_SOLO = env("NORMAL_SIGNAL_SOLO", "1") != "0"
+# 买卖提醒 @ 指定人（2026-12-10 新增，默认开）：买卖信号消息正文里只要出现
+# MENTION_STOCKS 任一标的，就在正文顶部插入 MENTION_TEXT（如 @邹国威 @陶惠文）。
+# MENTION_STOCKS 逗号分隔，名字或代码都行；MENTION_TEXT 为空则关闭插入。
+# 注意：文字 @ 只是显示，不会真提醒；配 MENTION_MOBILES（逗号分隔手机号，
+# 顺序与要 @ 的人对应）后 send_dingtalk 会带 at.atMobiles 触发钉钉真 @。
+MENTION_ENABLED = env("MENTION_ENABLED", "1") != "0"
+MENTION_STOCKS = tuple(x.strip() for x in env(
+    "MENTION_STOCKS", "风华高科,德福科技,株冶集团,南大光电,富乐德"
+).replace("，", ",").split(",") if x.strip())
+MENTION_TEXT = env("MENTION_TEXT", "@邹国威 @陶惠文")
+MENTION_MOBILES = tuple(x.strip() for x in env(
+    "MENTION_MOBILES", "").replace("，", ",").split(",") if x.strip())
 # 收盘总结报告：由 workflow_dispatch 的 report_run 参数触发（daily/weekly/monthly/auto）。
 # 当天所有买卖信号写入 state["signal_log"] 跨日保留，供 15:00 日报 / 周五 15:30 周报 /
 # 月末 15:00 月报读取汇总。REPORT_FORCE=1 无视窗口强制生成（测试用）。
@@ -623,8 +635,10 @@ def save_state(state):
 
 
 # SECTION: dingtalk
-def send_dingtalk(title, markdown_text):
-    """推送 markdown 消息到钉钉群机器人，成功返回 True"""
+def send_dingtalk(title, markdown_text, at_mobiles=None, at_user_ids=None):
+    """推送 markdown 消息到钉钉群机器人，成功返回 True。
+    at_mobiles / at_user_ids：选填，传入后写入 at 字段，真正 @ 到指定成员；
+    需同时在正文里出现 @某人 文案，钉钉客户端才会显示提醒。"""
     if not WEBHOOK:
         log("未配置 DINGTALK_WEBHOOK，跳过推送")
         return False
@@ -639,10 +653,20 @@ def send_dingtalk(title, markdown_text):
         sep = "&" if "?" in url else "?"
         url = f"{url}{sep}timestamp={ts}&sign={sign}"
 
-    payload = json.dumps({
+    payload_obj = {
         "msgtype": "markdown",
         "markdown": {"title": title, "text": markdown_text},
-    }).encode("utf-8")
+    }
+    # 真正 @ 人：atMobiles/atUserIds 与正文里的 @文案配合才会触发提醒。
+    at = {}
+    if at_mobiles:
+        at["atMobiles"] = list(at_mobiles)
+    if at_user_ids:
+        at["atUserIds"] = list(at_user_ids)
+    if at:
+        at["isAtAll"] = False
+        payload_obj["at"] = at
+    payload = json.dumps(payload_obj).encode("utf-8")
 
     req = urllib.request.Request(url, data=payload, headers={
         "Content-Type": "application/json;charset=utf-8",
@@ -725,6 +749,18 @@ def fmt_signal_name(name):
         # 普通卖点：浅绿加粗（跌破阻力线，低优先级合并提醒）
         return f'**<font color=#66CC66>{name}</font>**'
     return f"`{name}`"
+
+
+def mention_prefix(lines):
+    """买卖信号行列表命中 MENTION_STOCKS 任一标的时，返回要插入正文顶部的
+    @ 文案（如 '@邹国威 @陶惠文\\n\\n'）；未命中或关闭则返回空串。
+    名字或代码都可命中；只对传进来的买卖信号行判断，避免板块/无关提醒误触发。"""
+    if not MENTION_ENABLED or not MENTION_TEXT or not lines:
+        return ""
+    body = "\n".join(str(x) for x in lines)
+    if not any((s and s in body) for s in MENTION_STOCKS):
+        return ""
+    return MENTION_TEXT + "\n\n"
 
 
 # 市场情绪着色：沿用 A 股红涨绿跌习惯；中性信息用红绿之间的橙色。
@@ -2487,23 +2523,29 @@ def main():
     if sig_lines:
         if SIGNAL_SOLO_MERGE:
             # 合并模式（默认）：多条买卖信号放进同一条消息，标题/尾注各出现一次
+            mention = mention_prefix(sig_lines)
             sig_text = (f"### {sig_title}\n\n"
+                        + mention
                         + "\n".join(sig_lines)
                         + f"\n\n> 优先级：最高｜共 {len(sig_lines)} 条｜数据源：{sig_src}｜{now_text}")
             if KEYWORD and KEYWORD not in sig_text:
                 sig_text += f"\n\n<!-- {KEYWORD} -->"
-            signal_ok = send_dingtalk(sig_title, sig_text)
+            signal_ok = send_dingtalk(sig_title, sig_text,
+                                      at_mobiles=MENTION_MOBILES if mention else None)
             log(f"买卖提醒 {len(sig_lines)} 条合并为 1 条最高优先级推送："
-                f"{'成功' if signal_ok else '失败'}")
+                f"{'成功' if signal_ok else '失败'}"
+                + ("（含 @名单）" if mention else ""))
         else:
             # 逐条模式（旧行为，设 SIGNAL_SOLO_MERGE=0 恢复）
             for line in sig_lines:
+                mention = mention_prefix([line])
                 sig_text = (f"### {sig_title}\n\n"
-                            f"{line}\n\n"
+                            f"{mention}{line}\n\n"
                             f"> 优先级：最高｜数据源：{sig_src}｜{now_text}")
                 if KEYWORD and KEYWORD not in sig_text:
                     sig_text += f"\n\n<!-- {KEYWORD} -->"
-                if not send_dingtalk(sig_title, sig_text):
+                if not send_dingtalk(sig_title, sig_text,
+                                     at_mobiles=MENTION_MOBILES if mention else None):
                     signal_ok = False
             log(f"买卖提醒 {len(sig_lines)} 条逐条单独推送："
                 f"{'成功' if signal_ok else '失败'}")
@@ -2513,14 +2555,18 @@ def main():
     normal_ok = True
     if normal_lines and NORMAL_SIGNAL_SOLO:
         normal_title = f"【普通买卖点】{DINGTITLE}"
+        mention = mention_prefix(normal_lines)
         normal_text = (f"### {normal_title}\n\n"
+                       + mention
                        + "\n".join(normal_lines)
                        + f"\n\n> 数据源：{sig_src}｜{now_text}")
         if KEYWORD and KEYWORD not in normal_text:
             normal_text += f"\n\n<!-- {KEYWORD} -->"
-        normal_ok = send_dingtalk(normal_title, normal_text)
+        normal_ok = send_dingtalk(normal_title, normal_text,
+                                  at_mobiles=MENTION_MOBILES if mention else None)
         log(f"普通买卖点 {len(normal_lines)} 条合并独立推送："
-            f"{'成功' if normal_ok else '失败'}")
+            f"{'成功' if normal_ok else '失败'}"
+            + ("（含 @名单）" if mention else ""))
     elif normal_lines:
         # 回退模式：普通信号并回合并提醒
         hits = [fmt_type("普通买卖点")] + normal_lines + hits

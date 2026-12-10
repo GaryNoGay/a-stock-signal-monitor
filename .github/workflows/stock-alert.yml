@@ -146,6 +146,11 @@ jobs:
           SIGNAL_SOLO_MERGE: ${{ secrets.SIGNAL_SOLO_MERGE }}
           # 选填：默认 1=普通买卖点(普通买+跌破阻力线普通卖)合并成一条独立钉钉，不和板块/人气/概念混推；设 0 回退
           NORMAL_SIGNAL_SOLO: ${{ secrets.NORMAL_SIGNAL_SOLO }}
+          # 选填：买卖提醒含指定标的时 @ 人。名单默认风华高科/德福科技/株冶集团/南大光电/富乐德；文案默认 @邹国威 @陶惠文
+          MENTION_ENABLED: ${{ secrets.MENTION_ENABLED }}
+          MENTION_STOCKS: ${{ secrets.MENTION_STOCKS }}
+          MENTION_TEXT: ${{ secrets.MENTION_TEXT }}
+          MENTION_MOBILES: ${{ secrets.MENTION_MOBILES }}
           SUPER_TRIPLE_FILTER: ${{ secrets.SUPER_TRIPLE_FILTER }}
           # 选填：五重过滤微调。趋势系数默认0.98（1.0=通达信严格、0=关闭）；放量倍数默认1.2
           TRIPLE_TREND_RATIO: ${{ secrets.TRIPLE_TREND_RATIO }}
