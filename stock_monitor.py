@@ -292,6 +292,25 @@ CONCEPT_FORCE = env("CONCEPT_FORCE") == "1"      # 强制推一次概念前三�
 AUX_ALERT_MINUTES = _env_int("AUX_ALERT_MINUTES", 15)
 
 
+def _interval_due(state, key, minutes, now, force=False):
+    """按「距上次实际检查是否满 minutes 分钟」判断是否到期。
+
+    不用 now.minute % N == 0：cron 每 5 分钟调度一次，但 Actions 冷启动有 1~2 分钟延迟，
+    实际运行的分钟恒为 5k+1 / 5k+2，对 15 取模永远不为 0，会导致降频消息永久不执行。
+    改用 state 记录上次执行时刻，按真实经过时间判断，延迟多少都不漏。
+    """
+    if force or minutes <= 5:
+        return True
+    stamp = state.setdefault("last_check", {}).get(key)
+    if not isinstance(stamp, (int, float)):
+        return True
+    try:
+        cur = now if now.tzinfo else now.replace(tzinfo=CST)
+        return (cur - datetime.fromtimestamp(stamp, CST)).total_seconds() >= minutes * 60
+    except Exception:
+        return True
+
+
 def _env_float(name, default):
     """读取浮点型环境变量，非法值回退默认值（GitHub 未配 Secret 注入空串）"""
     try:
@@ -623,6 +642,7 @@ def load_state():
     hot_prev = state.get("hot_prev")   # 上一轮热榜前N代码列表，判定「新冲进」用
     signal_log = state.get("signal_log", [])  # 当日买卖信号明细，跨日/周/月保留供总结报告读取
     close_prices = state.get("close_prices", {})  # 每日收盘价，供报告算信号成功率
+    last_check = state.get("last_check")  # 各类降频消息上次实际检查时间（epoch 秒）
     if state.get("date") != today:
         if state.get("date"):
             log(f"日期滚动 {state.get('date')} -> {today}，清空已触发记录与当日动态阈值")
@@ -645,10 +665,11 @@ def load_state():
             "sentiment_breadth_cache": {}, # 全市场宽度 TTL 缓存（跨日作废）
             "signal_log": signal_log if isinstance(signal_log, list) else [],  # 买卖信号历史跨日保留
             "close_prices": close_prices if isinstance(close_prices, dict) else {},  # 收盘价跨日保留
+            "last_check": last_check if isinstance(last_check, dict) else {},  # 降频检查时间跨日保留
         }
     state.setdefault("date", today)
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
-                "close_prices",
+                "close_prices", "last_check",
                 "sig_levels", "sector_prev", "concept_prev", "hot_rank_prev", "sentiment_fired",
                 "sentiment_index_hist", "sentiment_breadth_cache"):
         if not isinstance(state.get(key), dict):
@@ -2485,6 +2506,11 @@ def _market_context(start, end, now):
         if not in_span:
             continue
         first_p, last_p = in_span[0][1], in_span[-1][1]
+        # 日报只查当天一根K，首末价相同会恒等于 0%；用前一交易日收盘价作基准算当日涨跌
+        if start == end and len(in_span) == 1:
+            prev = [(d, p) for d, p in series if d < start]
+            if prev:
+                first_p = prev[-1][1]
         ctx["indexes"].append({
             "name": idx_changes[i][0] if i < len(idx_changes) else code,
             "first": first_p, "last": last_p,
@@ -3067,13 +3093,19 @@ def main():
         log(f"竞价选股异常（不影响其它信号）：{type(e).__name__}: {e}")
 
     # 热榜人气按 AUX_ALERT_MINUTES 降频（默认15分钟）；板块轮动按 SECTOR_ALERT_MINUTES（默认15分钟）。
+    # 用 state 记录上次实际检查时刻判断到期（不能用分钟取模：Actions 冷启动 1~2 分钟延迟会让它永不命中）。
     # 两者频率互相独立；手动强制运行（FORCE_RUN / SECTOR_FORCE）时照常执行，方便测试验证。
-    hot_due = (AUX_ALERT_MINUTES <= 5 or FORCE_RUN
-               or now.minute % AUX_ALERT_MINUTES == 0)
-    sector_due = (SECTOR_ALERT_MINUTES <= 5 or FORCE_RUN or SECTOR_FORCE
-                  or now.minute % SECTOR_ALERT_MINUTES == 0)
-    sentiment_due = (SENTIMENT_ALERT_MINUTES <= 5 or FORCE_RUN or MARKET_SENTIMENT_FORCE
-                     or now.minute % SENTIMENT_ALERT_MINUTES == 0)
+    hot_due = _interval_due(state, "hot", AUX_ALERT_MINUTES, now, FORCE_RUN)
+    sector_due = _interval_due(state, "sector", SECTOR_ALERT_MINUTES, now,
+                               FORCE_RUN or SECTOR_FORCE)
+    sentiment_due = _interval_due(state, "sentiment", SENTIMENT_ALERT_MINUTES, now,
+                                  FORCE_RUN or MARKET_SENTIMENT_FORCE)
+    if hot_due:
+        state["last_check"]["hot"] = now.timestamp()
+    if sector_due:
+        state["last_check"]["sector"] = now.timestamp()
+    if sentiment_due:
+        state["last_check"]["sentiment"] = now.timestamp()
 
     # 同花顺热榜新面孔 + 人气排名跃升（降频检查；当天每只票只提醒一次）
     hot_source = ""
