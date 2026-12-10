@@ -351,8 +351,10 @@ NORMAL_SIGNAL_SOLO = env("NORMAL_SIGNAL_SOLO", "1") != "0"
 # 买卖提醒 @ 指定人（2026-12-10 新增，默认开）：买卖信号消息正文里只要出现
 # MENTION_STOCKS 任一标的，就在正文顶部插入 MENTION_TEXT（如 @邹国威 @陶惠文）。
 # MENTION_STOCKS 逗号分隔，名字或代码都行；MENTION_TEXT 为空则关闭插入。
-# 注意：文字 @ 只是显示，不会真提醒；配 MENTION_MOBILES（逗号分隔手机号，
-# 顺序与要 @ 的人对应）后 send_dingtalk 会带 at.atMobiles 触发钉钉真 @。
+# 钉钉规则（2026-12-10 修正）：markdown 消息必须「正文出现 @手机号」且「at.atMobiles
+# 带该手机号」才会真提醒，只写 @姓名 不会被识别（实测只是普通文字）。因此命中时正文
+# 会自动补上 @手机号；手机端 markdown 的 @ 不高亮是钉钉限制，但提醒会送达。
+# MENTION_MOBILES 逗号分隔手机号，顺序与 MENTION_TEXT 里的人对应；被@人必须在群内。
 MENTION_ENABLED = env("MENTION_ENABLED", "1") != "0"
 MENTION_STOCKS = tuple(x.strip() for x in env(
     "MENTION_STOCKS", "风华高科,德福科技,株冶集团,南大光电,富乐德"
@@ -360,6 +362,8 @@ MENTION_STOCKS = tuple(x.strip() for x in env(
 MENTION_TEXT = env("MENTION_TEXT", "@邹国威 @陶惠文")
 MENTION_MOBILES = tuple(x.strip() for x in env(
     "MENTION_MOBILES", "").replace("，", ",").split(",") if x.strip())
+# 是否在正文里补 @手机号（钉钉 markdown 触发真 @ 的必要条件）；设 0 恢复旧纯名字文案
+MENTION_TEXT_INCLUDE_MOBILE = env("MENTION_TEXT_INCLUDE_MOBILE", "1") != "0"
 # 收盘总结报告：由 workflow_dispatch 的 report_run 参数触发（daily/weekly/monthly/auto）。
 # 当天所有买卖信号写入 state["signal_log"] 跨日保留，供 15:00 日报 / 周五 15:30 周报 /
 # 月末 15:00 月报读取汇总。REPORT_FORCE=1 无视窗口强制生成（测试用）。
@@ -764,7 +768,15 @@ def mention_prefix(lines):
     body = "\n".join(str(x) for x in lines)
     if not any((s and s in body) for s in MENTION_STOCKS):
         return ""
-    return MENTION_TEXT + "\n\n"
+    text = MENTION_TEXT
+    if MENTION_TEXT_INCLUDE_MOBILE and MENTION_MOBILES:
+        # 钉钉要求 markdown 正文里出现 @手机号，atMobiles 才会真正触发提醒。
+        # 保留名字文案，后面补上 @手机号；已写在文案里的不重复追加。
+        extra = " ".join(f"@{m}" for m in MENTION_MOBILES
+                         if f"@{m}" not in text)
+        if extra:
+            text = f"{text} {extra}"
+    return text + "\n\n"
 
 
 # 市场情绪着色：沿用 A 股红涨绿跌习惯；中性信息用红绿之间的橙色。
