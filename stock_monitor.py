@@ -161,12 +161,12 @@ SECRET = env("DINGTALK_SECRET")
 DINGTITLE = env("DINGTALK_TITLE", "重要提醒")
 KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 
-# 默认监控规则（兜底用）：19 只股票，价格阈值留空=只盯分时买卖信号。
+# 默认监控规则（兜底用）：21 只股票，价格阈值留空=只盯分时买卖信号。
 # 宙邦转债已于 2026-11-27 从监控中移除；南大光电于 2026-11-30 加入；
 # 博迁新材/长电科技/有研新材/中国稀土于 2026-12-01 加入；
 # 亨通光电/风华高科/科创半导体设备ETF/海立股份/株冶集团于 2026-12-08 同步进兜底清单；
 # 星宸科技(301536)/昊华科技(600378)/富乐德(301297)于 2026-12-08 新增（云端 STOCK_RULES 已同步）；
-# 新莱应材(300260)于 2026-12-10 新增。
+# 新莱应材(300260)于 2026-12-10 新增；太辰光(300570)/长白山(603099)于 2026-12-10 新增。
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
 DEFAULT_RULES = "\n".join([
     "sz002436,兴森科技,,",
@@ -188,6 +188,8 @@ DEFAULT_RULES = "\n".join([
     "sh600378,昊华科技,,",
     "sz301297,富乐德,,",
     "sz300260,新莱应材,,",
+    "sz300570,太辰光,,",
+    "sh603099,长白山,,",
 ])
 RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
 STATE_FILE = env("STATE_FILE", "state.json")
@@ -274,9 +276,9 @@ SRC_LABEL_MAX = _env_int("SRC_LABEL_MAX", 3)         # 合并消息数据源尾�
 # 选股口径：score=四因子综合打分（默认）；pct=旧版只按当日涨幅排名
 SECTOR_LEADER_MODE = env("SECTOR_LEADER_MODE", "score")
 SECTOR_FORCE = env("SECTOR_FORCE") == "1"      # 强制推送一次前三（测试用）
-# 板块轮动检查间隔（分钟）：默认 5 = 每轮检查（cron 每 5 分钟一轮）。
-# 设 10 = 隔轮检查（频率减半），设 15 = 每 15 分钟；同一板块当天仍只提醒一次不会刷屏。
-SECTOR_ALERT_MINUTES = _env_int("SECTOR_ALERT_MINUTES", 5)
+# 板块轮动检查间隔（分钟）：默认 10 = 隔轮检查（cron 每 5 分钟一轮，2026-12-10 起频率减半）。
+# 行业板块与题材概念共用此开关；设 5 = 恢复每轮检查，设 15 = 每 15 分钟；同一板块当天仍只提醒一次不会刷屏。
+SECTOR_ALERT_MINUTES = _env_int("SECTOR_ALERT_MINUTES", 10)
 # 题材概念板块轮动：与行业板块并行的第二套（数据源 m:90+t:3），默认开启。
 # 两套各自独立快照/去重，设 CONCEPT_ENABLED=0 只关概念、行业不受影响。
 CONCEPT_ENABLED = env("CONCEPT_ENABLED", "1") != "0"
