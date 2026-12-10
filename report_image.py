@@ -233,8 +233,17 @@ def render_report_png(payload, font_path=None):
     return buf.getvalue()
 
 
-def upload_png(png_bytes, filename, token, repo, branch="master"):
-    """把 PNG 上传到公开仓库目录，返回 (raw_url, err)。同名文件先取 sha 覆盖。"""
+def _pages_url(repo, path):
+    """把 owner/repo 转成 GitHub Pages 的 github.io 链接（走 CDN，国内比 raw 稳）。"""
+    owner, _, name = repo.partition("/")
+    return "https://{}.github.io/{}/{}".format(owner.lower(), name, path)
+
+
+def upload_png(png_bytes, filename, token, repo, branch="master", use_pages=True):
+    """把 PNG 上传到公开仓库目录，返回 (图片URL, err)。同名文件先取 sha 覆盖。
+
+    use_pages=True 时返回 github.io CDN 链接（钉钉加载更快更稳），失败兜底 raw。
+    """
     if not token:
         return None, "未提供 REPORT_IMAGE_TOKEN"
     api = "https://api.github.com"
@@ -276,4 +285,6 @@ def upload_png(png_bytes, filename, token, repo, branch="master"):
         req(base, method="PUT", data=json.dumps(payload).encode("utf-8"))
     except Exception as e:
         return None, "上传失败：{}".format(e)
+    if use_pages:
+        return _pages_url(repo, path), None
     return "https://raw.githubusercontent.com/{}/{}/{}".format(repo, branch, path), None
