@@ -2391,12 +2391,12 @@ def _success_lines(stats, with_stock=False):
     return lines
 
 
-def _advice_lines(stats):
-    """周报优化建议：基于成功率数据给出可操作的调参方向。"""
+def _advice_lines(stats, period_name="本期"):
+    """优化建议：基于成功率数据给出可操作的调参方向（日报/周报/月报通用）。"""
     lines = ["#### 优化建议"]
     rate, denom = _success_rate(stats["total"])
     if denom < 5:
-        lines.append(f"- 本周可判定信号仅 {denom} 条，样本偏少，建议先积累数据再据此调参。")
+        lines.append(f"- {period_name}可判定信号仅 {denom} 条，样本偏少，建议先积累数据再据此调参。")
         return lines
     rate_num = _rate_num(stats["total"])
     if rate_num < 45:
@@ -2578,9 +2578,10 @@ def _success_table_lines(stats, with_stock=False):
     return lines
 
 
-def _advice_table_lines(stats):
+def _advice_table_lines(stats, period_name="本期"):
     """优化建议表格化：引用块逐条列出。"""
-    return ["**━━━ 优化建议 ━━━**"] + ["> " + s.lstrip("- ") for s in _advice_lines(stats)[1:]]
+    return ["**━━━ 优化建议 ━━━**"] + ["> " + s.lstrip("- ")
+                                      for s in _advice_lines(stats, period_name)[1:]]
 
 
 def _cell(t, c="gray", b=False):
@@ -2645,27 +2646,25 @@ def _build_report_payload(report_type, now, start, end, period_name, records,
                 sig_rows.append(row)
             secs.append({"kind": "table", "title": "按信号类型（成功率/次数）",
                          "cols": 6, "rows": sig_rows})
-        # 周报/月报：按标的
-        if report_type in ("weekly", "monthly"):
-            st_sorted = sorted(stats["stock"].items(),
-                               key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"],
-                               reverse=True)
-            st_rows = []
-            for i in range(0, min(len(st_sorted), 12), 3):
-                group = st_sorted[i:i + 3]
-                row = []
-                for k, v in group:
-                    row += [_cell(k), _cell(f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})",
-                                            _rate_color(v))]
-                st_rows.append(row)
-            if st_rows:
-                secs.append({"kind": "table", "title": "按标的（成功率/次数）",
-                             "cols": 6, "rows": st_rows})
-        # 周报优化建议
-        if report_type == "weekly":
-            adv = [s.lstrip("- ") for s in _advice_lines(stats)[1:]]
-            if adv:
-                secs.append({"kind": "note", "title": "优化建议", "lines": adv})
+        # 按标的（日报/周报/月报统一输出）
+        st_sorted = sorted(stats["stock"].items(),
+                           key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"],
+                           reverse=True)
+        st_rows = []
+        for i in range(0, min(len(st_sorted), 12), 3):
+            group = st_sorted[i:i + 3]
+            row = []
+            for k, v in group:
+                row += [_cell(k), _cell(f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})",
+                                        _rate_color(v))]
+            st_rows.append(row)
+        if st_rows:
+            secs.append({"kind": "table", "title": "按标的（成功率/次数）",
+                         "cols": 6, "rows": st_rows})
+        # 优化建议（日报/周报/月报统一输出）
+        adv = [s.lstrip("- ") for s in _advice_lines(stats, period_name)[1:]]
+        if adv:
+            secs.append({"kind": "note", "title": "优化建议", "lines": adv})
     # 大盘情绪与走势（周报/月报）
     if ctx:
         b = ctx.get("breadth")
@@ -2756,8 +2755,8 @@ def _push_report_image(title, payload, report_type, now, fallback_text=""):
 def run_report(report_type, now):
     """收盘后生成当日/本周/本月买卖信号总结并推送钉钉。
 
-    默认只输出统计 + 成功率（周报额外给优化建议），不再逐条展示明细；
-    REPORT_SHOW_DETAIL=1 回退旧的明细分页行为。
+    日报/周报/月报统一输出：统计 + 成功率（含按标的）+ 优化建议 + 大盘情绪与走势；
+    不再逐条展示明细，REPORT_SHOW_DETAIL=1 回退旧的明细分页行为。
     """
     from collections import Counter
     state = load_state()
@@ -2787,7 +2786,7 @@ def run_report(report_type, now):
             close_map = _collect_close_prices(state, records,
                                               [x.get("date") for x in records], now)
             stats = _report_success_stats(records, close_map)
-            success_lines = _success_lines(stats, with_stock=(report_type != "daily"))
+            success_lines = _success_lines(stats, with_stock=True)
             save_state(state)
         except Exception as e:
             log(f"成功率统计失败（不影响报告主体）：{e}")
@@ -2816,18 +2815,18 @@ def run_report(report_type, now):
         lines += _section("信号概览", [("信号总数", f"{len(records)} 条"),
                                       ("涉及标的", f"{len(stocks)} 只")])
         if stats:
-            lines += [""] + _success_table_lines(stats, with_stock=(report_type != "daily"))
+            lines += [""] + _success_table_lines(stats, with_stock=True)
         # 大盘数据只取一次，文字版和图片版共用（原先两次请求让周报慢约45秒）
         ctx_for_image = None
-        if report_type in ("weekly", "monthly") and REPORT_MARKET_ANALYSIS:
+        if REPORT_MARKET_ANALYSIS:
             try:
                 ctx_for_image = _market_context(start, end, now)
                 if stats:
                     lines += [""] + _market_lines(ctx_for_image, stats, period_name)
             except Exception as e:
                 log(f"大盘分析失败（不影响报告主体）：{e}")
-        if report_type == "weekly" and stats:
-            lines += [""] + _advice_table_lines(stats)
+        if stats:
+            lines += [""] + _advice_table_lines(stats, period_name)
         lines.append(f"> 数据源：分时信号历史（共 {len(records)} 条）"
                      f"｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
         text = "\n".join(lines)
@@ -2843,7 +2842,7 @@ def run_report(report_type, now):
         if not ok:
             ok = send_dingtalk(title, text)
             log(f"{period_name}总结 {len(records)} 条（文字表格"
-                f"{'+优化建议' if report_type == 'weekly' and stats else ''}）"
+                f"{'+优化建议' if stats else ''}）"
                 f"推送{'成功' if ok else '失败'}")
         else:
             log(f"{period_name}总结 {len(records)} 条（表格图片）推送成功")
@@ -2875,8 +2874,8 @@ def run_report(report_type, now):
             part.extend(base_stats)
             if success_lines:
                 part += [""] + success_lines
-            if report_type == "weekly" and stats:
-                part += [""] + _advice_lines(stats)
+            if stats:
+                part += [""] + _advice_lines(stats, period_name)
         part.append(f"> 数据源：分时信号历史（共 {len(records)} 条）"
                     f"｜第 {idx}/{total_pages} 页｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
         text = "\n".join(part)

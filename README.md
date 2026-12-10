@@ -12,12 +12,12 @@
 > 不和板块/人气/概念混推。`NORMAL_SIGNAL_SOLO=0` 可回退并回最高优先级。
 > **收盘总结报告（2026-12-10 改版）**：每条信号写入 `state["signal_log"]` 跨日保留（45 天）；每天 15:00 当日总结、周五 15:30 周总结、每月最后一天 15:00 月总结，
 > **默认只推统计、不再逐条展示明细**：含方向（买/卖）、分级（黄金/普通）、按信号类型、按标的，以及**成功率**——当日收盘价高于买入信号价算成功、低于卖出信号价算成功，持平单列，取不到价的不计分母；
-> 周报额外给**优化建议**（整体/黄金普通/买卖/信号类型/标的各维度的调参方向），周报/月报还结合**大盘情绪与走势**（指数区间涨跌、涨跌家数、情绪等级、与信号胜率的关联解读）。cron-job 传 `report_run=daily/weekly/monthly` 触发。
+> **日报/周报/月报格式统一**（2026-12-10 起）：三种报告都给**优化建议**（整体/黄金普通/买卖/信号类型/标的各维度的调参方向）并**结合大盘情绪与走势**（指数区间涨跌、涨跌家数、情绪等级、与信号胜率的关联解读）；只是统计区间不同（当日/本周/本月）。cron-job 传 `report_run=daily/weekly/monthly` 触发。
 > **表格图片（2026-12-10）**：报告默认渲染成一张表格化 PNG，钉钉 markdown 用 `![](图片URL)` 内嵌（webhook 不支持 image 消息，只能外链）；生成后传到公开仓库 `reports/` 目录。渲染/上传失败自动降级回下方文字表格。
 > 需要在 workflow 配 `REPORT_IMAGE_TOKEN`（有公开仓库写权限的 PAT）；`REPORT_IMAGE_REPO`（默认 `GaryNoGay/zouguowei`）、`REPORT_IMAGE_BRANCH`（默认 `master`）、`REPORT_IMAGE_ENABLED=0` 可关图片只用文字。图片 URL 走 `github.io` CDN（国内快），需该仓库已开启 GitHub Pages；`REPORT_IMAGE_TEXT_FALLBACK=0` 可不在图下附文字兜底。字体用仓库内 `assets/NotoSansSC-Regular.otf`（开源 OFL），仅报告运行时装 Pillow。
 > **表格化排版（文字降级）**：钉钉 markdown 不支持原生表格（`|---|---|` 会原样显示成文字），故用「引用块 + 加粗 + `│` 分列」模拟表格，日报/周报/月报格式统一。
 > 成功率收盘价存 `state["close_prices"]`（`REPORT_CLOSE_DAYS=60` 天）：当天用实时价、历史缺失日用腾讯不复权日K补；`REPORT_SUCCESS_ENABLED=0` 可关闭。
-> `REPORT_MARKET_ANALYSIS=0` 关闭周报/月报大盘分析；`REPORT_SHOW_DETAIL=1` 恢复旧的逐条明细分页（此时 `REPORT_CHUNK_BYTES` 默认14000 调每页大小、`REPORT_DETAIL_MAX` 默认500 限制明细条数）。
+> `REPORT_MARKET_ANALYSIS=0` 关闭日报/周报/月报的大盘分析；`REPORT_SHOW_DETAIL=1` 恢复旧的逐条明细分页（此时 `REPORT_CHUNK_BYTES` 默认14000 调每页大小、`REPORT_DETAIL_MAX` 默认500 限制明细条数）。
 > 新增**超强买点 / 超强卖点**：分时买（卖）点出现且同一分钟主力吸筹（出货）VAR7 ≥ 本轮峰值×40% 时，
 > 升级为「超强买点 / 超强卖点」，替换该分钟普通信号避免重复。出货强度用吸货公式的镜像：
 > 创 38 分钟新高 + 收盘回落力度，EMA3 平滑后按本轮峰值比判定。
