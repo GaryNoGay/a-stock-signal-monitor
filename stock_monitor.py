@@ -161,12 +161,13 @@ SECRET = env("DINGTALK_SECRET")
 DINGTITLE = env("DINGTALK_TITLE", "重要提醒")
 KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 
-# 默认监控规则（兜底用）：21 只股票，价格阈值留空=只盯分时买卖信号。
+# 默认监控规则（兜底用）：22 只股票，价格阈值留空=只盯分时买卖信号。
 # 宙邦转债已于 2026-11-27 从监控中移除；南大光电于 2026-11-30 加入；
 # 博迁新材/长电科技/有研新材/中国稀土于 2026-12-01 加入；
 # 亨通光电/风华高科/科创半导体设备ETF/海立股份/株冶集团于 2026-12-08 同步进兜底清单；
 # 星宸科技(301536)/昊华科技(600378)/富乐德(301297)于 2026-12-08 新增（云端 STOCK_RULES 已同步）；
-# 新莱应材(300260)于 2026-12-10 新增；太辰光(300570)/长白山(603099)于 2026-12-10 新增。
+# 新莱应材(300260)于 2026-12-10 新增；太辰光(300570)/长白山(603099)于 2026-12-10 新增；
+# 中国长城(000066)于 2026-12-10 新增。
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
 DEFAULT_RULES = "\n".join([
     "sz002436,兴森科技,,",
@@ -190,6 +191,7 @@ DEFAULT_RULES = "\n".join([
     "sz300260,新莱应材,,",
     "sz300570,太辰光,,",
     "sh603099,长白山,,",
+    "sz000066,中国长城,,",
 ])
 RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
 STATE_FILE = env("STATE_FILE", "state.json")
@@ -284,10 +286,10 @@ SECTOR_ALERT_MINUTES = _env_int("SECTOR_ALERT_MINUTES", 15)
 CONCEPT_ENABLED = env("CONCEPT_ENABLED", "1") != "0"
 CONCEPT_FORCE = env("CONCEPT_FORCE") == "1"      # 强制推一次概念前三（测试用）
 
-# 热榜人气降频：默认每 10 分钟检查一次（原来每 5 分钟一轮）。
-# cron 仍每 5 分钟触发，热榜隔轮运行；价格阈值、分时信号、板块轮动不受影响。
-# 设 5 = 恢复每轮检查，设 0 = 每轮检查，设 15 = 每 15 分钟。
-AUX_ALERT_MINUTES = _env_int("AUX_ALERT_MINUTES", 10)
+# 热榜人气降频：默认每 15 分钟检查一次（2026-12-10 由 5→10→15）。
+# cron 仍每 5 分钟触发，热榜每 15 分钟运行；价格阈值、分时信号不受影响。
+# 设 5 或 0 = 恢复每轮检查，设 10 = 隔轮检查。
+AUX_ALERT_MINUTES = _env_int("AUX_ALERT_MINUTES", 15)
 
 
 def _env_float(name, default):
@@ -2461,7 +2463,7 @@ def main():
     except Exception as e:
         log(f"竞价选股异常（不影响其它信号）：{type(e).__name__}: {e}")
 
-    # 热榜人气按 AUX_ALERT_MINUTES 降频（默认10分钟）；板块轮动按 SECTOR_ALERT_MINUTES（默认5=每轮）。
+    # 热榜人气按 AUX_ALERT_MINUTES 降频（默认15分钟）；板块轮动按 SECTOR_ALERT_MINUTES（默认15分钟）。
     # 两者频率互相独立；手动强制运行（FORCE_RUN / SECTOR_FORCE）时照常执行，方便测试验证。
     hot_due = (AUX_ALERT_MINUTES <= 5 or FORCE_RUN
                or now.minute % AUX_ALERT_MINUTES == 0)
