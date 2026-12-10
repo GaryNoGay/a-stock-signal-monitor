@@ -274,6 +274,7 @@ jobs:
           REPORT_IMAGE_TOKEN: ${{ secrets.REPORT_IMAGE_TOKEN }}
           REPORT_IMAGE_REPO: ${{ secrets.REPORT_IMAGE_REPO }}
           REPORT_IMAGE_BRANCH: ${{ secrets.REPORT_IMAGE_BRANCH }}
+          REPORT_IMAGE_TEXT_FALLBACK: ${{ secrets.REPORT_IMAGE_TEXT_FALLBACK }}
         run: python3 stock_monitor.py
 
       - name: 保存本轮触发状态

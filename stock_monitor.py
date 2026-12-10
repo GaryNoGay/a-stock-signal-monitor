@@ -393,6 +393,8 @@ REPORT_DETAIL_MAX = _env_int("REPORT_DETAIL_MAX", 500)
 # 钉钉 webhook 不支持 image 消息，只能靠外链图片；渲染/上传失败会自动降级回原来的文字表格消息。
 # REPORT_IMAGE_ENABLED=0 关闭图片、只用文字；REPORT_IMAGE_REPO 为可写公开仓库（需配 REPORT_IMAGE_TOKEN Secret）。
 REPORT_IMAGE_ENABLED = env("REPORT_IMAGE_ENABLED", "1") != "0"
+# 图片消息下方是否附文字版兜底（手机端 markdown 图片加载失败时仍能看到数据）；设 0 只发图片
+REPORT_IMAGE_TEXT_FALLBACK = env("REPORT_IMAGE_TEXT_FALLBACK", "1") != "0"
 REPORT_IMAGE_REPO = env("REPORT_IMAGE_REPO", "GaryNoGay/zouguowei").strip()
 REPORT_IMAGE_BRANCH = env("REPORT_IMAGE_BRANCH", "master").strip() or "master"
 SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
@@ -2705,8 +2707,12 @@ def _build_report_payload(report_type, now, start, end, period_name, records,
     return payload
 
 
-def _push_report_image(title, payload, report_type, now):
-    """生成图片→上传公开仓库→发 ![](url) markdown；任何失败返回 False 走文字降级。"""
+def _push_report_image(title, payload, report_type, now, fallback_text=""):
+    """生成图片→上传公开仓库→发 ![](url) markdown；任何失败返回 False 走文字降级。
+
+    fallback_text 为文字版报告，附在图片下方作手机端图片加载失败时的兜底；
+    REPORT_IMAGE_TEXT_FALLBACK=0 可不附（消息更短）。
+    """
     if not REPORT_IMAGE_ENABLED:
         return False
     token = env("REPORT_IMAGE_TOKEN", "")
@@ -2729,11 +2735,17 @@ def _push_report_image(title, payload, report_type, now):
     if err or not raw_url:
         log(f"报告图片上传失败（降级文字）：{err}")
         return False
-    # 图片 markdown：标题 + 摘要 + 图片（数据都在图里，不再附完整文字表格避免超 20KB）
+    # 图片 markdown：标题 + 摘要 + 图片；下方附文字版作手机端图片加载失败的兜底
     brief = payload.get("subtitle", "")
     text = (f"### {title}\n\n{brief}\n\n"
-            f"![]({raw_url})\n\n"
-            f"> 表格图片如手机端不显示，点图片查看大图；完整数据以图片为准。")
+            f"![]({raw_url})")
+    if REPORT_IMAGE_TEXT_FALLBACK and fallback_text:
+        # 去掉文字版里重复的 ### 标题行，避免消息里出现两次大标题
+        fb = "\n".join(l for l in fallback_text.splitlines()
+                       if not l.startswith("### "))
+        text += f"\n\n---\n\n> 若上图未显示，以下为文字版：\n\n{fb.strip()}"
+    else:
+        text += "\n\n> 表格图片如手机端不显示，点图片查看大图；完整数据以图片为准。"
     if KEYWORD and KEYWORD not in text:
         text += f"\n\n<!-- {KEYWORD} -->"
     ok = send_dingtalk(title, text)
@@ -2827,7 +2839,7 @@ def run_report(report_type, now):
             payload = _build_report_payload(report_type, now, start, end, period_name,
                                             records, sides, grades, sigs, stocks,
                                             stats, ctx_for_image, title)
-            ok = _push_report_image(title, payload, report_type, now)
+            ok = _push_report_image(title, payload, report_type, now, text)
         if not ok:
             ok = send_dingtalk(title, text)
             log(f"{period_name}总结 {len(records)} 条（文字表格"
