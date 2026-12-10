@@ -276,9 +276,9 @@ SRC_LABEL_MAX = _env_int("SRC_LABEL_MAX", 3)         # 合并消息数据源尾�
 # 选股口径：score=四因子综合打分（默认）；pct=旧版只按当日涨幅排名
 SECTOR_LEADER_MODE = env("SECTOR_LEADER_MODE", "score")
 SECTOR_FORCE = env("SECTOR_FORCE") == "1"      # 强制推送一次前三（测试用）
-# 板块轮动检查间隔（分钟）：默认 10 = 隔轮检查（cron 每 5 分钟一轮，2026-12-10 起频率减半）。
-# 行业板块与题材概念共用此开关；设 5 = 恢复每轮检查，设 15 = 每 15 分钟；同一板块当天仍只提醒一次不会刷屏。
-SECTOR_ALERT_MINUTES = _env_int("SECTOR_ALERT_MINUTES", 10)
+# 板块轮动检查间隔（分钟）：默认 15 = 每 15 分钟检查（cron 每 5 分钟一轮，隔两轮检查）。
+# 行业板块与题材概念共用此开关；设 5 = 每轮检查、10 = 隔轮检查；同一板块当天仍只提醒一次不会刷屏。
+SECTOR_ALERT_MINUTES = _env_int("SECTOR_ALERT_MINUTES", 15)
 # 题材概念板块轮动：与行业板块并行的第二套（数据源 m:90+t:3），默认开启。
 # 两套各自独立快照/去重，设 CONCEPT_ENABLED=0 只关概念、行业不受影响。
 CONCEPT_ENABLED = env("CONCEPT_ENABLED", "1") != "0"
@@ -364,6 +364,9 @@ MENTION_MOBILES = tuple(x.strip() for x in env(
     "MENTION_MOBILES", "").replace("，", ",").split(",") if x.strip())
 # 是否在正文里补 @手机号（钉钉 markdown 触发真 @ 的必要条件）；设 0 恢复旧纯名字文案
 MENTION_TEXT_INCLUDE_MOBILE = env("MENTION_TEXT_INCLUDE_MOBILE", "1") != "0"
+# 钉钉会把正文的 @手机号 自动渲染成 @姓名；配了手机号时正文只写手机号，避免
+# 「名字 + 手机号」导致 @ 显示两遍（2026-12-10 实测）。设 0 恢复旧的名字+手机号样式。
+MENTION_TEXT_ONLY_MOBILE = env("MENTION_TEXT_ONLY_MOBILE", "1") != "0"
 # 收盘总结报告：由 workflow_dispatch 的 report_run 参数触发（daily/weekly/monthly/auto）。
 # 当天所有买卖信号写入 state["signal_log"] 跨日保留，供 15:00 日报 / 周五 15:30 周报 /
 # 月末 15:00 月报读取汇总。REPORT_FORCE=1 无视窗口强制生成（测试用）。
@@ -768,15 +771,16 @@ def mention_prefix(lines):
     body = "\n".join(str(x) for x in lines)
     if not any((s and s in body) for s in MENTION_STOCKS):
         return ""
-    text = MENTION_TEXT
-    if MENTION_TEXT_INCLUDE_MOBILE and MENTION_MOBILES:
-        # 钉钉要求 markdown 正文里出现 @手机号，atMobiles 才会真正触发提醒。
-        # 保留名字文案，后面补上 @手机号；已写在文案里的不重复追加。
+    if MENTION_MOBILES and MENTION_TEXT_INCLUDE_MOBILE:
+        # 钉钉要求 markdown 正文出现 @手机号才真提醒，且客户端会把 @手机号自动
+        # 渲染成 @姓名。所以默认只写 @手机号（钉钉渲染一次），避免名字重复两遍。
+        mobiles = " ".join(f"@{m}" for m in MENTION_MOBILES)
+        if MENTION_TEXT_ONLY_MOBILE:
+            return mobiles + "\n\n"
         extra = " ".join(f"@{m}" for m in MENTION_MOBILES
-                         if f"@{m}" not in text)
-        if extra:
-            text = f"{text} {extra}"
-    return text + "\n\n"
+                         if f"@{m}" not in MENTION_TEXT)
+        return (f"{MENTION_TEXT} {extra}".strip() if extra else MENTION_TEXT) + "\n\n"
+    return MENTION_TEXT + "\n\n"
 
 
 # 市场情绪着色：沿用 A 股红涨绿跌习惯；中性信息用红绿之间的橙色。
