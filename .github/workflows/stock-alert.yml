@@ -261,6 +261,9 @@ jobs:
           # 收盘总结报告（由 cron-job 传 report_run 触发；报告分支不依赖交易时段）
           REPORT_RUN: ${{ github.event.inputs.report_run || '' }}
           SIGNAL_LOG_DAYS: ${{ secrets.SIGNAL_LOG_DAYS }}
+          REPORT_SUCCESS_ENABLED: ${{ secrets.REPORT_SUCCESS_ENABLED }}
+          REPORT_SHOW_DETAIL: ${{ secrets.REPORT_SHOW_DETAIL }}
+          REPORT_CLOSE_DAYS: ${{ secrets.REPORT_CLOSE_DAYS }}
         run: python3 stock_monitor.py
 
       - name: 保存本轮触发状态

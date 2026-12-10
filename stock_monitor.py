@@ -375,7 +375,14 @@ MENTION_TEXT_ONLY_MOBILE = env("MENTION_TEXT_ONLY_MOBILE", "1") != "0"
 REPORT_RUN = env("REPORT_RUN", "").strip().lower()
 REPORT_FORCE = env("REPORT_FORCE", "0") == "1"
 SIGNAL_LOG_DAYS = _env_int("SIGNAL_LOG_DAYS", 45)   # 历史保留天数，够覆盖月报+跨月
-# 报告分页：钉钉 markdown 单条消息体上限约 20KB，信号多时明细塞一条会被拒（errcode 460101）。
+# 成功率口径（2026-12-10）：收盘价高于信号价=买入成功，低于信号价=卖出成功；持平单独列。
+# 日报取当天收盘价写入 state["close_prices"]，周报/月报对缺失日期用腾讯不复权日K补取。
+REPORT_SUCCESS_ENABLED = env("REPORT_SUCCESS_ENABLED", "1") != "0"
+REPORT_CLOSE_DAYS = _env_int("REPORT_CLOSE_DAYS", 60)   # 收盘价历史保留天数
+# 明细默认不展示（2026-12-10 起只出统计+成功率，周报额外给优化建议）；
+# 设 REPORT_SHOW_DETAIL=1 恢复旧的逐条明细分页行为。
+REPORT_SHOW_DETAIL = env("REPORT_SHOW_DETAIL", "0") == "1"
+# 报告分页：仅在 REPORT_SHOW_DETAIL=1 时用。钉钉 markdown 单条上限约 20KB，
 # 明细按字节切成多页发送，每页带页码；统计基于全量记录，只在最后一页附。
 # REPORT_DETAIL_MAX 限制最多展示的明细条数（取最近 N 条，统计仍用全量）；设 0 不限制。
 REPORT_CHUNK_BYTES = _env_int("REPORT_CHUNK_BYTES", 14000)
@@ -605,6 +612,7 @@ def load_state():
     last_pick_date = state.get("last_pick_date")
     hot_prev = state.get("hot_prev")   # 上一轮热榜前N代码列表，判定「新冲进」用
     signal_log = state.get("signal_log", [])  # 当日买卖信号明细，跨日/周/月保留供总结报告读取
+    close_prices = state.get("close_prices", {})  # 每日收盘价，供报告算信号成功率
     if state.get("date") != today:
         if state.get("date"):
             log(f"日期滚动 {state.get('date')} -> {today}，清空已触发记录与当日动态阈值")
@@ -626,9 +634,11 @@ def load_state():
             "sentiment_index_hist": {},    # 指数上一轮点位（算 5 分钟急跌，跨日作废）
             "sentiment_breadth_cache": {}, # 全市场宽度 TTL 缓存（跨日作废）
             "signal_log": signal_log if isinstance(signal_log, list) else [],  # 买卖信号历史跨日保留
+            "close_prices": close_prices if isinstance(close_prices, dict) else {},  # 收盘价跨日保留
         }
     state.setdefault("date", today)
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
+                "close_prices",
                 "sig_levels", "sector_prev", "concept_prev", "hot_rank_prev", "sentiment_fired",
                 "sentiment_index_hist", "sentiment_breadth_cache"):
         if not isinstance(state.get(key), dict):
@@ -641,6 +651,12 @@ def load_state():
         cutoff = (datetime.now(CST) - timedelta(days=SIGNAL_LOG_DAYS)).strftime("%Y-%m-%d")
         state["signal_log"] = [x for x in state["signal_log"]
                                if isinstance(x, dict) and x.get("date", "") >= cutoff]
+    # 收盘价历史同样裁剪，避免 state 无限膨胀
+    if state.get("close_prices"):
+        cutoff = (datetime.now(CST) - timedelta(days=REPORT_CLOSE_DAYS)).strftime("%Y-%m-%d")
+        for d in list(state["close_prices"]):
+            if d < cutoff:
+                state["close_prices"].pop(d, None)
     return state
 
 
@@ -2238,12 +2254,186 @@ def _chunk_report_lines(lines, max_bytes):
     return pages
 
 
+def _fetch_day_close(code, date_str):
+    """腾讯不复权日K取指定日期收盘价（补历史用），失败返回 None。"""
+    try:
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={code},day,,,30"
+        raw = _http_get(url, timeout=10).decode("utf-8", "ignore")
+        rows = json.loads(raw).get("data", {}).get(code, {}).get("day", [])
+        for row in rows:
+            if len(row) > 2 and row[0] == date_str:
+                return _num(row[2])
+    except Exception as e:
+        log(f"日K收盘价获取失败 {code} {date_str}: {e}")
+    return None
+
+
+def _collect_close_prices(state, records, dates, now):
+    """收集报告期内收盘价写回 state：当天用实时行情、历史缺失日用不复权日K补。"""
+    store = state.setdefault("close_prices", {})
+    today_str = now.strftime("%Y-%m-%d")
+    for d in sorted(set(dates)):
+        codes = {x.get("code") for x in records
+                 if x.get("date") == d and isinstance(x.get("code"), str) and x["code"]}
+        if not codes:
+            continue
+        slot = store.setdefault(d, {})
+        missing = sorted(c for c in codes if not isinstance(slot.get(c), (int, float)))
+        if not missing:
+            continue
+        if d == today_str:
+            # 收盘后实时价即当日收盘价，一次批量取回，零额外请求开销
+            prices, _src = fetch_prices(missing)
+            for c in missing:
+                p = prices.get(c)
+                if isinstance(p, (int, float)) and p > 0:
+                    slot[c] = p
+        else:
+            for c in missing:
+                p = _fetch_day_close(c, d)
+                if isinstance(p, (int, float)) and p > 0:
+                    slot[c] = p
+        log(f"收盘价补齐 {d}：{len([c for c in codes if isinstance(slot.get(c), (int, float))])}/{len(codes)} 只")
+    cutoff = (now - timedelta(days=REPORT_CLOSE_DAYS)).strftime("%Y-%m-%d")
+    for d in list(store):
+        if d < cutoff:
+            store.pop(d, None)
+    return store
+
+
+def _rate_num(b):
+    denom = b["ok"] + b["bad"] + b["flat"]
+    return b["ok"] / denom * 100 if denom else None
+
+
+def _success_rate(b):
+    denom = b["ok"] + b["bad"] + b["flat"]
+    return (f"{b['ok'] / denom * 100:.1f}%" if denom else "--"), denom
+
+
+def _report_success_stats(records, close_map):
+    """按「收盘价 vs 信号触发价」判定成败，返回各维度汇总。
+
+    买入收盘价高于信号价=成功，卖出低于信号价=成功，几乎持平单列；
+    取不到收盘价的不计入成功率分母，只记 unknown。
+    """
+    def bucket():
+        return {"ok": 0, "bad": 0, "flat": 0, "unknown": 0}
+
+    total = bucket()
+    by_side = {"买": bucket(), "卖": bucket()}
+    by_grade = {"黄金": bucket(), "普通": bucket()}
+    by_signal, by_stock = {}, {}
+
+    for x in records:
+        close = (close_map.get(x.get("date")) or {}).get(x.get("code"))
+        price = x.get("price")
+        side = "买" if x.get("side") == "buy" else "卖"
+        sig = x.get("signal", "?")
+        stock = x.get("stock", "?")
+        buckets = [total, by_side[side], by_grade[_signal_grade(x)],
+                   by_signal.setdefault(sig, bucket()),
+                   by_stock.setdefault(stock, bucket())]
+        if (not isinstance(close, (int, float)) or not isinstance(price, (int, float))
+                or price <= 0):
+            for b in buckets:
+                b["unknown"] += 1
+            continue
+        diff = close - price
+        key = ("flat" if abs(diff) < 0.005 else
+               "ok" if ((side == "买" and diff > 0) or (side == "卖" and diff < 0))
+               else "bad")
+        for b in buckets:
+            b[key] += 1
+    return {"total": total, "side": by_side, "grade": by_grade,
+            "signal": by_signal, "stock": by_stock}
+
+
+def _success_lines(stats, with_stock=False):
+    """成功率统计行。with_stock=True 时附按标的 Top8（次数+成功率）。"""
+    t = stats["total"]
+    rate, denom = _success_rate(t)
+    lines = ["#### 成功率",
+             f"- 整体：**{rate}**（成功 {t['ok']} / 失败 {t['bad']} / 持平 {t['flat']}"
+             + (f" / 无收盘价 {t['unknown']}" if t["unknown"] else "") + "）",
+             "> 口径：买入收盘价高于信号价算成功、卖出低于信号价算成功，持平单列"]
+    if denom <= 0:
+        lines.append("- 本周期无可判定信号（缺收盘价数据）")
+        return lines
+    for label, key in (("买入", "买"), ("卖出", "卖"),
+                       ("黄金级", "黄金"), ("普通级", "普通")):
+        b = stats["side"][key] if key in stats["side"] else stats["grade"][key]
+        r, n = _success_rate(b)
+        lines.append(f"- {label}：{r}（成功 {b['ok']}/{n}）")
+    sigs = [(k, v) for k, v in stats["signal"].items()
+            if v["ok"] + v["bad"] + v["flat"] > 0]
+    if sigs:
+        sigs.sort(key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"], reverse=True)
+        lines.append("- 按信号：" + "、".join(
+            f"{k} {_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})"
+            for k, v in sigs[:10]))
+    if with_stock:
+        stocks = sorted(stats["stock"].items(),
+                        key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"], reverse=True)
+        lines.append("- 按标的：" + "、".join(
+            f"{k} {_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})"
+            for k, v in stocks[:8]))
+    return lines
+
+
+def _advice_lines(stats):
+    """周报优化建议：基于成功率数据给出可操作的调参方向。"""
+    lines = ["#### 优化建议"]
+    rate, denom = _success_rate(stats["total"])
+    if denom < 5:
+        lines.append(f"- 本周可判定信号仅 {denom} 条，样本偏少，建议先积累数据再据此调参。")
+        return lines
+    rate_num = _rate_num(stats["total"])
+    if rate_num < 45:
+        lines.append(f"- 整体成功率 {rate} 偏低，建议减少盘中频繁操作，优先只跟黄金级信号。")
+    elif rate_num >= 60:
+        lines.append(f"- 整体成功率 {rate} 稳定，当前参数可继续沿用。")
+    else:
+        lines.append(f"- 整体成功率 {rate} 中性，暂不大改参数，先看细分项。")
+
+    gold, normal = stats["grade"]["黄金"], stats["grade"]["普通"]
+    gd, nd = _rate_num(gold), _rate_num(normal)
+    if gd is not None and nd is not None and gd - nd >= 10:
+        lines.append(f"- 黄金级成功率 {_success_rate(gold)[0]} 明显高于普通级 {_success_rate(normal)[0]}，"
+                     f"建议收紧普通级过滤或降低其推送优先级，把注意力放在黄金级。")
+    elif gd is not None and nd is not None and nd - gd >= 10:
+        lines.append(f"- 普通级成功率 {_success_rate(normal)[0]} 高于黄金级 {_success_rate(gold)[0]}，"
+                     f"建议复核黄金级触发条件是否过严。")
+
+    buy, sell = stats["side"]["买"], stats["side"]["卖"]
+    bd, sd = _rate_num(buy), _rate_num(sell)
+    if bd is not None and sd is not None and bd - sd >= 10:
+        lines.append(f"- 买入成功率 {_success_rate(buy)[0]} 高于卖出 {_success_rate(sell)[0]}，"
+                     f"卖点参数（中线过滤 0.5% / 阻力线阈值）值得优先复核。")
+    elif bd is not None and sd is not None and sd - bd >= 10:
+        lines.append(f"- 卖出成功率 {_success_rate(sell)[0]} 高于买入 {_success_rate(buy)[0]}，"
+                     f"买点过滤（五重条件 / 低于中线 0.5%）可考虑收紧。")
+
+    for label, source, limit in (("信号类型", stats["signal"], 3),
+                                 ("标的", stats["stock"], 3)):
+        weak = [(k, v) for k, v in source.items()
+                if v["ok"] + v["bad"] + v["flat"] >= limit]
+        if not weak:
+            continue
+        k, v = min(weak, key=lambda kv: _rate_num(kv[1]) if _rate_num(kv[1]) is not None else 999)
+        r = _rate_num(v)
+        if r is not None and r < 45:
+            n = v["ok"] + v["bad"] + v["flat"]
+            lines.append(f"- {label}「{k}」触发 {n} 次、成功率仅 {_success_rate(v)[0]}，"
+                         f"建议重点复核或临时降低关注优先级。")
+    return lines[:6]
+
+
 def run_report(report_type, now):
     """收盘后生成当日/本周/本月买卖信号总结并推送钉钉。
 
-    从 state 的 signal_log 读取本周期明细，输出：逐条明细（时间/标的/方向/信号/价格/涨幅）
-    + 统计（总条数、买/卖、黄金/普通、按信号类型、按标的Top）。无信号也推送一条占位。
-    报告成功与否不影响 state（只读），失败时返回 1 便于日志排查。
+    默认只输出统计 + 成功率（周报额外给优化建议），不再逐条展示明细；
+    REPORT_SHOW_DETAIL=1 回退旧的明细分页行为。
     """
     from collections import Counter
     state = load_state()
@@ -2266,34 +2456,61 @@ def run_report(report_type, now):
         log(f"{period_name}总结：无信号，推送{'成功' if ok else '失败'}")
         return 0 if ok else 1
 
+    # 成功率：当天收盘价写回 state（周报/月报可直接复用），失败不影响报告主体
+    stats, success_lines = None, []
+    if REPORT_SUCCESS_ENABLED:
+        try:
+            close_map = _collect_close_prices(state, records,
+                                              [x.get("date") for x in records], now)
+            stats = _report_success_stats(records, close_map)
+            success_lines = _success_lines(stats, with_stock=(report_type != "daily"))
+            save_state(state)
+        except Exception as e:
+            log(f"成功率统计失败（不影响报告主体）：{e}")
+            stats, success_lines = None, []
+
+    sides = Counter("买" if x.get("side") == "buy" else "卖" for x in records)
+    grades = Counter(_signal_grade(x) for x in records)
+    sigs = Counter(x.get("signal", "?") for x in records)
+    stocks = Counter(x.get("stock", "?") for x in records)
+    base_stats = ["#### 统计",
+                  f"- 方向：买入 **{sides.get('买', 0)}** 条 / 卖出 **{sides.get('卖', 0)}** 条｜"
+                  f"分级：黄金 **{grades.get('黄金', 0)}** / 普通 **{grades.get('普通', 0)}**",
+                  "- 按信号：" + "、".join(f"{k} {v}" for k, v in sigs.most_common()),
+                  "- 按标的：" + "、".join(f"{k} {v}" for k, v in stocks.most_common(8))]
+
     header_lines = [f"### {title}", "",
                     f"**{period_name}（{start} ~ {end}）共 {len(records)} 条买卖信号**", ""]
 
-    # 逐条明细（超上限时只展示最近 N 条，统计仍用全量）
+    if not REPORT_SHOW_DETAIL:
+        lines = list(header_lines) + base_stats
+        if success_lines:
+            lines += [""] + success_lines
+        if report_type == "weekly" and stats:
+            lines += [""] + _advice_lines(stats)
+        lines.append(f"> 数据源：分时信号历史（共 {len(records)} 条）"
+                     f"｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+        text = "\n".join(lines)
+        if KEYWORD and KEYWORD not in text:
+            text += f"\n\n<!-- {KEYWORD} -->"
+        ok = send_dingtalk(title, text)
+        log(f"{period_name}总结 {len(records)} 条（统计+成功率"
+            f"{'+优化建议' if report_type == 'weekly' and stats else ''}）"
+            f"推送{'成功' if ok else '失败'}")
+        return 0 if ok else 1
+
+    # 回退：逐条明细分页（REPORT_SHOW_DETAIL=1）
     detail_records = records[-REPORT_DETAIL_MAX:] if REPORT_DETAIL_MAX > 0 else records
     detail_lines = []
     for x in detail_records:
         chg = x.get("chg")
         chg_txt = f"{chg:+.2f}%" if isinstance(chg, (int, float)) else "--"
-        grade = _signal_grade(x)
-        side_txt = "买" if x.get("side") == "buy" else "卖"
         detail_lines.append(
             f"- {x.get('hhmm', '--')} {fmt_stock(x.get('stock', '?'), x.get('code'))} "
-            f"{side_txt} {fmt_signal_name(x.get('signal', '?'))}（{grade}）"
+            f"{'买' if x.get('side') == 'buy' else '卖'} "
+            f"{fmt_signal_name(x.get('signal', '?'))}（{_signal_grade(x)}）"
             f"｜**{x.get('price', 0):.3f}**（{chg_txt}）"
         )
-
-    # 统计（基于全量记录，只在最后一页附）
-    sides = Counter("买" if x.get("side") == "buy" else "卖" for x in records)
-    grades = Counter(_signal_grade(x) for x in records)
-    sigs = Counter(x.get("signal", "?") for x in records)
-    stocks = Counter(x.get("stock", "?") for x in records)
-    stats_lines = ["#### 统计",
-                   f"- 方向：买入 **{sides.get('买', 0)}** 条 / 卖出 **{sides.get('卖', 0)}** 条｜"
-                   f"分级：黄金 **{grades.get('黄金', 0)}** / 普通 **{grades.get('普通', 0)}**",
-                   "- 按信号：" + "、".join(f"{k} {v}" for k, v in sigs.most_common()),
-                   "- 按标的：" + "、".join(f"{k} {v}" for k, v in stocks.most_common(8))]
-
     pages = _chunk_report_lines(detail_lines, REPORT_CHUNK_BYTES) or [[]]
     total_pages = len(pages)
     all_ok = True
@@ -2305,7 +2522,11 @@ def run_report(report_type, now):
             part.append(f"> 明细仅展示最近 {len(detail_records)} 条，共 {len(records)} 条（统计为全量）")
         if idx == total_pages:
             part.append("")
-            part.extend(stats_lines)
+            part.extend(base_stats)
+            if success_lines:
+                part += [""] + success_lines
+            if report_type == "weekly" and stats:
+                part += [""] + _advice_lines(stats)
         part.append(f"> 数据源：分时信号历史（共 {len(records)} 条）"
                     f"｜第 {idx}/{total_pages} 页｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
         text = "\n".join(part)
