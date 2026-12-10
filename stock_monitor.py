@@ -382,6 +382,8 @@ REPORT_CLOSE_DAYS = _env_int("REPORT_CLOSE_DAYS", 60)   # 收盘价历史保留�
 # 明细默认不展示（2026-12-10 起只出统计+成功率，周报额外给优化建议）；
 # 设 REPORT_SHOW_DETAIL=1 恢复旧的逐条明细分页行为。
 REPORT_SHOW_DETAIL = env("REPORT_SHOW_DETAIL", "0") == "1"
+# 周报/月报结合大盘情绪与走势分析：额外取指数日K + 市场宽度，设 0 关闭。
+REPORT_MARKET_ANALYSIS = env("REPORT_MARKET_ANALYSIS", "1") != "0"
 # 报告分页：仅在 REPORT_SHOW_DETAIL=1 时用。钉钉 markdown 单条上限约 20KB，
 # 明细按字节切成多页发送，每页带页码；统计基于全量记录，只在最后一页附。
 # REPORT_DETAIL_MAX 限制最多展示的明细条数（取最近 N 条，统计仍用全量）；设 0 不限制。
@@ -2429,6 +2431,144 @@ def _advice_lines(stats):
     return lines[:6]
 
 
+def _kv_rows(pairs, cols=2):
+    """钉钉兼容的伪表格行：引用块 + 加粗字段 + │ 分列。
+    钉钉 markdown 不支持原生表格（|---|---| 会原样显示成文字），故用引用块做表格化排版。"""
+    lines = []
+    for i in range(0, len(pairs), cols):
+        chunk = pairs[i:i + cols]
+        lines.append("> " + "　│　".join(f"**{k}**　{v}" for k, v in chunk))
+    return lines
+
+
+def _section(title, pairs, cols=2):
+    return [f"**━━━ {title} ━━━**"] + _kv_rows(pairs, cols)
+
+
+def _fetch_index_kline(code, days=45):
+    """腾讯不复权日K取指数收盘价序列，返回 [(date, close), ...]。"""
+    try:
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={code},day,,,{days}"
+        raw = _http_get(url, timeout=12).decode("utf-8", "ignore")
+        rows = json.loads(raw).get("data", {}).get(code, {}).get("day", [])
+        out = []
+        for row in rows:
+            if len(row) > 2:
+                p = _num(row[2])
+                if p:
+                    out.append((row[0], p))
+        return out
+    except Exception as e:
+        log(f"指数日K获取失败 {code}: {e}")
+        return []
+
+
+def _market_context(start, end, now):
+    """收集大盘环境与区间走势（周报/月报用），失败项留空不影响报告。"""
+    ctx = {"indexes": [], "breadth": None, "level": "", "reasons": []}
+    try:
+        idx_changes = fetch_index_changes()
+    except Exception:
+        idx_changes = []
+    codes = [c.strip() for c in SENTIMENT_INDEX_CODES.split(",") if c.strip()]
+    for i, code in enumerate(codes):
+        series = _fetch_index_kline(code, 45)
+        in_span = [(d, p) for d, p in series if start <= d <= end]
+        if not in_span:
+            continue
+        first_p, last_p = in_span[0][1], in_span[-1][1]
+        ctx["indexes"].append({
+            "name": idx_changes[i][0] if i < len(idx_changes) else code,
+            "first": first_p, "last": last_p,
+            "chg": (last_p / first_p - 1) * 100 if first_p else 0.0,
+            "hi": max(p for _, p in in_span), "lo": min(p for _, p in in_span),
+            "days": len(in_span), "last_date": in_span[-1][0],
+        })
+    try:
+        ctx["breadth"] = fetch_market_breadth()
+        ctx["level"], ctx["reasons"] = judge_market_sentiment(idx_changes, ctx["breadth"])
+    except Exception as e:
+        log(f"大盘情绪取数失败：{e}")
+    return ctx
+
+
+def _market_lines(ctx, stats, period_name):
+    """大盘情绪表 + 走势研判 + 与信号胜率的关联解读。"""
+    lines = []
+    b = ctx.get("breadth")
+    level_cn = {"": "平稳偏暖", "yellow": "偏弱（黄灯）", "red": "低迷（红灯）"}.get(
+        ctx.get("level", ""), "--")
+    pairs = [("情绪等级", level_cn)]
+    if b:
+        pairs += [("涨跌家数", f"{b['up']}↑ / {b['down']}↓"),
+                  ("涨停/跌停", f"{b['limit_up']} / {b['limit_down']}")]
+    lines += _section("大盘情绪（最新交易日）", pairs)
+
+    idxs = ctx.get("indexes") or []
+    if not idxs:
+        lines.append("> 大盘走势数据暂不可用")
+        return lines
+    lines += _section(f"大盘走势（{period_name}）",
+                      [(x["name"], f"{x['last']:.0f}　{x['chg']:+.2f}%") for x in idxs])
+    avg = sum(x["chg"] for x in idxs) / len(idxs)
+    tone = ("指数明显走强" if avg >= 3 else "指数震荡上行" if avg >= 0.5 else
+            "指数窄幅震荡" if avg > -0.5 else "指数震荡回落" if avg > -3 else "指数明显走弱")
+    detail = f"> 研判：{tone}（主要指数平均 {avg:+.2f}%）"
+    if b:
+        detail += f"，{b['up']} 家上涨 / {b['down']} 家下跌"
+    lines.append(detail)
+
+    rate = _rate_num(stats["total"])
+    if rate is None:
+        return lines
+    if avg >= 0.5 and rate < 50:
+        note = "大盘偏强但信号胜率偏低，建议复核信号质量，别把普涨当成信号有效。"
+    elif avg <= -0.5 and rate >= 60:
+        note = "大盘走弱环境下信号仍保持较高胜率，策略抗跌性较好。"
+    elif avg >= 0.5 and rate >= 60:
+        note = "信号胜率与大盘走强形成共振，表现符合预期。"
+    elif avg <= -0.5 and rate < 50:
+        note = "大盘走弱叠加信号胜率偏低，建议减少操作、等待企稳。"
+    else:
+        note = "大盘震荡，信号表现中性，维持现有参数观察。"
+    lines.append(f"> 关联：{note}")
+    return lines
+
+
+def _success_table_lines(stats, with_stock=False):
+    """成功率表格化行，供新格式使用（旧回退路径仍用 _success_lines）。"""
+    t = stats["total"]
+    rate, denom = _success_rate(t)
+    lines = _section("成功率", [("整体", f"**{rate}**"),
+                                ("成功/失败/持平", f"{t['ok']}/{t['bad']}/{t['flat']}")])
+    if denom <= 0:
+        return lines + ["> 本周期无可判定信号（缺收盘价数据）"]
+    lines += _kv_rows([("买入", _success_rate(stats["side"]["买"])[0]),
+                       ("卖出", _success_rate(stats["side"]["卖"])[0]),
+                       ("黄金级", _success_rate(stats["grade"]["黄金"])[0]),
+                       ("普通级", _success_rate(stats["grade"]["普通"])[0])])
+    sigs = [(k, v) for k, v in stats["signal"].items()
+            if v["ok"] + v["bad"] + v["flat"] > 0]
+    if sigs:
+        sigs.sort(key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"], reverse=True)
+        lines.append("> ── 按信号类型 ──")
+        lines += _kv_rows([(k, f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})")
+                           for k, v in sigs[:10]])
+    if with_stock:
+        stocks = sorted(stats["stock"].items(),
+                        key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"], reverse=True)
+        lines.append("> ── 按标的 ──")
+        lines += _kv_rows([(k, f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})")
+                           for k, v in stocks[:8]])
+    lines.append("> 口径：买收盘价高于信号价=成功、卖低于=成功，持平单列")
+    return lines
+
+
+def _advice_table_lines(stats):
+    """优化建议表格化：引用块逐条列出。"""
+    return ["**━━━ 优化建议 ━━━**"] + ["> " + s.lstrip("- ") for s in _advice_lines(stats)[1:]]
+
+
 def run_report(report_type, now):
     """收盘后生成当日/本周/本月买卖信号总结并推送钉钉。
 
@@ -2483,11 +2623,24 @@ def run_report(report_type, now):
                     f"**{period_name}（{start} ~ {end}）共 {len(records)} 条买卖信号**", ""]
 
     if not REPORT_SHOW_DETAIL:
-        lines = list(header_lines) + base_stats
-        if success_lines:
-            lines += [""] + success_lines
+        # 表格化统一格式（钉钉不支持原生表格，用引用块+加粗+│分列模拟）
+        lines = [f"### {title}", "", f"**{period_name}（{start} ~ {end}）**", ""]
+        lines += _section("信号分布", [
+            ("买入", f"{sides.get('买', 0)} 条"), ("卖出", f"{sides.get('卖', 0)} 条"),
+            ("黄金", f"{grades.get('黄金', 0)} 条"), ("普通", f"{grades.get('普通', 0)} 条"),
+        ])
+        lines += _section("信号概览", [("信号总数", f"{len(records)} 条"),
+                                      ("涉及标的", f"{len(stocks)} 只")])
+        if stats:
+            lines += [""] + _success_table_lines(stats, with_stock=(report_type != "daily"))
+        if report_type in ("weekly", "monthly") and REPORT_MARKET_ANALYSIS and stats:
+            try:
+                ctx = _market_context(start, end, now)
+                lines += [""] + _market_lines(ctx, stats, period_name)
+            except Exception as e:
+                log(f"大盘分析失败（不影响报告主体）：{e}")
         if report_type == "weekly" and stats:
-            lines += [""] + _advice_lines(stats)
+            lines += [""] + _advice_table_lines(stats)
         lines.append(f"> 数据源：分时信号历史（共 {len(records)} 条）"
                      f"｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
         text = "\n".join(lines)

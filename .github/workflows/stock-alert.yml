@@ -262,6 +262,7 @@ jobs:
           REPORT_RUN: ${{ github.event.inputs.report_run || '' }}
           SIGNAL_LOG_DAYS: ${{ secrets.SIGNAL_LOG_DAYS }}
           REPORT_SUCCESS_ENABLED: ${{ secrets.REPORT_SUCCESS_ENABLED }}
+          REPORT_MARKET_ANALYSIS: ${{ secrets.REPORT_MARKET_ANALYSIS }}
           REPORT_SHOW_DETAIL: ${{ secrets.REPORT_SHOW_DETAIL }}
           REPORT_CLOSE_DAYS: ${{ secrets.REPORT_CLOSE_DAYS }}
         run: python3 stock_monitor.py
