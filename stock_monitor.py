@@ -371,7 +371,7 @@ SIGNAL_SOLO_MERGE = env("SIGNAL_SOLO_MERGE", "1") != "0"
 # 设 0 回退旧行为（普通信号并回最高优先级/合并提醒）。
 NORMAL_SIGNAL_SOLO = env("NORMAL_SIGNAL_SOLO", "1") != "0"
 # 买卖提醒 @ 指定人（2026-12-10 新增，默认开）：买卖信号消息正文里只要出现
-# MENTION_STOCKS 任一标的，就在正文顶部插入 MENTION_TEXT（如 @邹国威 @陶惠文）。
+# MENTION_STOCKS 任一标的，就在正文顶部插入 MENTION_TEXT（当前 @邹国威）。
 # MENTION_STOCKS 逗号分隔，名字或代码都行；MENTION_TEXT 为空则关闭插入。
 # 钉钉规则（2026-12-10 修正）：markdown 消息必须「正文出现 @手机号」且「at.atMobiles
 # 带该手机号」才会真提醒，只写 @姓名 不会被识别（实测只是普通文字）。因此命中时正文
@@ -379,9 +379,9 @@ NORMAL_SIGNAL_SOLO = env("NORMAL_SIGNAL_SOLO", "1") != "0"
 # MENTION_MOBILES 逗号分隔手机号，顺序与 MENTION_TEXT 里的人对应；被@人必须在群内。
 MENTION_ENABLED = env("MENTION_ENABLED", "1") != "0"
 MENTION_STOCKS = tuple(x.strip() for x in env(
-    "MENTION_STOCKS", "风华高科,德福科技,株冶集团,南大光电,富乐德"
+    "MENTION_STOCKS", "长白山,株冶集团,中国稀土,德福科技"
 ).replace("，", ",").split(",") if x.strip())
-MENTION_TEXT = env("MENTION_TEXT", "@邹国威 @陶惠文")
+MENTION_TEXT = env("MENTION_TEXT", "@邹国威")
 MENTION_MOBILES = tuple(x.strip() for x in env(
     "MENTION_MOBILES", "").replace("，", ",").split(",") if x.strip())
 # 是否在正文里补 @手机号（钉钉 markdown 触发真 @ 的必要条件）；设 0 恢复旧纯名字文案
