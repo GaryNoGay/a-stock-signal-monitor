@@ -268,6 +268,9 @@ jobs:
           REPORT_MARKET_ANALYSIS: ${{ secrets.REPORT_MARKET_ANALYSIS }}
           REPORT_SHOW_DETAIL: ${{ secrets.REPORT_SHOW_DETAIL }}
           REPORT_CLOSE_DAYS: ${{ secrets.REPORT_CLOSE_DAYS }}
+          # 成功率口径：默认 1=超额口径（剔除大盘同涨同跌，相对当日信号平均）；设 0 回退旧的绝对口径
+          REPORT_SUCCESS_EXCESS: ${{ secrets.REPORT_SUCCESS_EXCESS }}
+          REPORT_SUCCESS_FLAT_PCT: ${{ secrets.REPORT_SUCCESS_FLAT_PCT }}
           # 报告图片：渲染表格 PNG 传到公开仓库，钉钉 markdown 用 ![](url) 内嵌。
           # 需配 REPORT_IMAGE_TOKEN（有公开仓库写权限的 PAT）；设 REPORT_IMAGE_ENABLED=0 关图片只用文字。
           REPORT_IMAGE_ENABLED: ${{ secrets.REPORT_IMAGE_ENABLED }}

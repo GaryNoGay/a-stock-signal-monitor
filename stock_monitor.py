@@ -399,6 +399,13 @@ SIGNAL_LOG_DAYS = _env_int("SIGNAL_LOG_DAYS", 45)   # 历史保留天数，够�
 # 日报取当天收盘价写入 state["close_prices"]，周报/月报对缺失日期用腾讯不复权日K补取。
 REPORT_SUCCESS_ENABLED = env("REPORT_SUCCESS_ENABLED", "1") != "0"
 REPORT_CLOSE_DAYS = _env_int("REPORT_CLOSE_DAYS", 60)   # 收盘价历史保留天数
+# 成功率口径（2026-12-11）：默认「超额口径」=每条信号与当日全体信号的平均涨跌比较，
+# 买入跑赢当日均值/卖出跑输当日均值算成功，剔除大盘同涨同跌的系统性偏差。
+# 旧口径（收盘价 vs 信号价的绝对涨跌）在普涨日会把所有卖出误判为失败、显得黄金级很差。
+# REPORT_SUCCESS_EXCESS=0 回退旧的绝对口径。
+REPORT_SUCCESS_EXCESS = env("REPORT_SUCCESS_EXCESS", "1") != "0"
+# 超额口径的「持平」带宽（±百分比）；低于此幅度不计入成败分母，避免均值附近噪音。
+REPORT_SUCCESS_FLAT_PCT = _env_float("REPORT_SUCCESS_FLAT_PCT", 0.05)
 # 明细默认不展示（2026-12-10 起只出统计+成功率，周报额外给优化建议）；
 # 设 REPORT_SHOW_DETAIL=1 恢复旧的逐条明细分页行为。
 REPORT_SHOW_DETAIL = env("REPORT_SHOW_DETAIL", "0") == "1"
@@ -2343,52 +2350,83 @@ def _success_rate(b):
     return (f"{b['ok'] / denom * 100:.1f}%" if denom else "--"), denom
 
 
-def _report_success_stats(records, close_map):
-    """按「收盘价 vs 信号触发价」判定成败，返回各维度汇总。
+def _report_success_stats(records, close_map, excess=None):
+    """判定每条信号的成败，返回各维度汇总。
 
-    买入收盘价高于信号价=成功，卖出低于信号价=成功，几乎持平单列；
-    取不到收盘价的不计入成功率分母，只记 unknown。
+    默认「超额口径」（2026-12-11）：每条信号的「信号价→当日收盘」涨跌幅，
+    减去当日全体有效信号的平均涨跌幅（=当日大盘系统性涨跌的近似），得到超额；
+    买入超额为正/卖出超额为负算成功，|超额|<FLAT_PCT 单列持平。
+    这样剔除大盘同涨同跌——普涨日不再把所有卖出误判为失败，黄金级/普通级可比。
+    excess=False 回退旧「绝对口径」：买收盘价高于信号价=成功、卖低于=成功。
+
+    取不到收盘价的计入 unknown、不进分母。当日仅 1 条信号时超额为 0 → 记持平。
     """
+    if excess is None:
+        excess = REPORT_SUCCESS_EXCESS
+
     def bucket():
         return {"ok": 0, "bad": 0, "flat": 0, "unknown": 0}
+
+    # 预取每条信号的价格数据，先算每日「信号→收盘」平均涨跌作为大盘基准
+    prepared = []
+    day_pcts = {}
+    for x in records:
+        close = (close_map.get(x.get("date")) or {}).get(x.get("code"))
+        price = x.get("price")
+        valid = (isinstance(close, (int, float)) and isinstance(price, (int, float))
+                 and price > 0)
+        pct = (close / price - 1) * 100 if valid else None
+        prepared.append((x, close, price, valid, pct))
+        if valid:
+            day_pcts.setdefault(x.get("date"), []).append(pct)
+    day_avg = {d: sum(v) / len(v) for d, v in day_pcts.items() if v}
 
     total = bucket()
     by_side = {"买": bucket(), "卖": bucket()}
     by_grade = {"黄金": bucket(), "普通": bucket()}
     by_signal, by_stock = {}, {}
 
-    for x in records:
-        close = (close_map.get(x.get("date")) or {}).get(x.get("code"))
-        price = x.get("price")
+    for x, close, price, valid, pct in prepared:
         side = "买" if x.get("side") == "buy" else "卖"
         sig = x.get("signal", "?")
         stock = x.get("stock", "?")
         buckets = [total, by_side[side], by_grade[_signal_grade(x)],
                    by_signal.setdefault(sig, bucket()),
                    by_stock.setdefault(stock, bucket())]
-        if (not isinstance(close, (int, float)) or not isinstance(price, (int, float))
-                or price <= 0):
+        if not valid:
             for b in buckets:
                 b["unknown"] += 1
             continue
-        diff = close - price
-        key = ("flat" if abs(diff) < 0.005 else
-               "ok" if ((side == "买" and diff > 0) or (side == "卖" and diff < 0))
-               else "bad")
+        if excess:
+            # 超额口径：与当日全体信号平均涨跌比较，剔除大盘系统性涨跌
+            base = day_avg.get(x.get("date"))
+            adj = (pct - base) if base is not None else pct
+            key = ("flat" if abs(adj) < REPORT_SUCCESS_FLAT_PCT else
+                   "ok" if ((side == "买" and adj > 0) or (side == "卖" and adj < 0))
+                   else "bad")
+        else:
+            diff = close - price
+            key = ("flat" if abs(diff) < 0.005 else
+                   "ok" if ((side == "买" and diff > 0) or (side == "卖" and diff < 0))
+                   else "bad")
         for b in buckets:
             b[key] += 1
     return {"total": total, "side": by_side, "grade": by_grade,
-            "signal": by_signal, "stock": by_stock}
+            "signal": by_signal, "stock": by_stock,
+            "excess": bool(excess)}
 
 
 def _success_lines(stats, with_stock=False):
     """成功率统计行。with_stock=True 时附按标的 Top8（次数+成功率）。"""
     t = stats["total"]
     rate, denom = _success_rate(t)
+    caliber = ("> 口径：剔除大盘同涨同跌——买入跑赢当日平均/卖出跑输当日平均算成功，持平单列"
+               if stats.get("excess") else
+               "> 口径：买入收盘价高于信号价算成功、卖出低于信号价算成功，持平单列")
     lines = ["#### 成功率",
              f"- 整体：**{rate}**（成功 {t['ok']} / 失败 {t['bad']} / 持平 {t['flat']}"
              + (f" / 无收盘价 {t['unknown']}" if t["unknown"] else "") + "）",
-             "> 口径：买入收盘价高于信号价算成功、卖出低于信号价算成功，持平单列"]
+             caliber]
     if denom <= 0:
         lines.append("- 本周期无可判定信号（缺收盘价数据）")
         return lines
@@ -2421,6 +2459,9 @@ def _advice_lines(stats, period_name="本期"):
         lines.append(f"- {period_name}可判定信号仅 {denom} 条，样本偏少，建议先积累数据再据此调参。")
         return lines
     rate_num = _rate_num(stats["total"])
+    if stats.get("excess"):
+        lines.append("- 成功率已剔除大盘同涨同跌（相对当日信号平均），反映信号相对质量；"
+                     "单周样本仅供参考，不足以据此改动触发条件。")
     if rate_num < 45:
         lines.append(f"- 整体成功率 {rate} 偏低，建议减少盘中频繁操作，优先只跟黄金级信号。")
     elif rate_num >= 60:
@@ -2430,21 +2471,28 @@ def _advice_lines(stats, period_name="本期"):
 
     gold, normal = stats["grade"]["黄金"], stats["grade"]["普通"]
     gd, nd = _rate_num(gold), _rate_num(normal)
+    gn, nn = gold["ok"] + gold["bad"] + gold["flat"], normal["ok"] + normal["bad"] + normal["flat"]
     if gd is not None and nd is not None and gd - nd >= 10:
         lines.append(f"- 黄金级成功率 {_success_rate(gold)[0]} 明显高于普通级 {_success_rate(normal)[0]}，"
-                     f"建议收紧普通级过滤或降低其推送优先级，把注意力放在黄金级。")
+                     f"可优先聚焦黄金级、降低普通级推送优先级（样本 黄金{gn}/普通{nn}，仍宜多看几周）。")
     elif gd is not None and nd is not None and nd - gd >= 10:
-        lines.append(f"- 普通级成功率 {_success_rate(normal)[0]} 高于黄金级 {_success_rate(gold)[0]}，"
-                     f"建议复核黄金级触发条件是否过严。")
+        # 新口径下若仍黄金偏低，不再武断归咎「触发条件过严」——那是旧绝对口径在普涨日的假象；
+        # 可能是黄金级里卖出占比高、或单周样本波动，提示继续观察而非直接改参数。
+        if stats.get("excess"):
+            lines.append(f"- 普通级成功率 {_success_rate(normal)[0]} 高于黄金级 {_success_rate(gold)[0]}，"
+                         f"但已剔除大盘影响，多为卖出占比/单周波动所致，建议多观察几周再定，勿据此认定黄金触发条件失效。")
+        else:
+            lines.append(f"- 普通级成功率 {_success_rate(normal)[0]} 高于黄金级 {_success_rate(gold)[0]}，"
+                         f"注意绝对口径在普涨日会低估卖出密集的黄金级，建议结合超额口径一起看。")
 
     buy, sell = stats["side"]["买"], stats["side"]["卖"]
     bd, sd = _rate_num(buy), _rate_num(sell)
     if bd is not None and sd is not None and bd - sd >= 10:
         lines.append(f"- 买入成功率 {_success_rate(buy)[0]} 高于卖出 {_success_rate(sell)[0]}，"
-                     f"卖点参数（中线过滤 0.5% / 阻力线阈值）值得优先复核。")
+                     f"卖点参数（中线过滤 0.5% / 阻力线阈值）可列入后续复核清单，暂不直接调整。")
     elif bd is not None and sd is not None and sd - bd >= 10:
         lines.append(f"- 卖出成功率 {_success_rate(sell)[0]} 高于买入 {_success_rate(buy)[0]}，"
-                     f"买点过滤（五重条件 / 低于中线 0.5%）可考虑收紧。")
+                     f"买点过滤（五重条件 / 低于中线 0.5%）可列入后续复核清单，暂不直接调整。")
 
     for label, source, limit in (("信号类型", stats["signal"], 3),
                                  ("标的", stats["stock"], 3)):
@@ -2458,7 +2506,7 @@ def _advice_lines(stats, period_name="本期"):
             n = v["ok"] + v["bad"] + v["flat"]
             lines.append(f"- {label}「{k}」触发 {n} 次、成功率仅 {_success_rate(v)[0]}，"
                          f"建议重点复核或临时降低关注优先级。")
-    return lines[:6]
+    return lines[:7]
 
 
 def _kv_rows(pairs, cols=2):
@@ -2558,8 +2606,11 @@ def _market_lines(ctx, stats, period_name):
     rate = _rate_num(stats["total"])
     if rate is None:
         return lines
+    rate_word = "超额胜率" if stats.get("excess") else "信号胜率"
     if avg >= 0.5 and rate < 50:
-        note = "大盘偏强但信号胜率偏低，建议复核信号质量，别把普涨当成信号有效。"
+        note = (f"大盘偏强但{rate_word}偏低，因已剔除大盘因素，值得复核信号质量。"
+                if stats.get("excess") else
+                "大盘偏强但信号胜率偏低，建议复核信号质量，别把普涨当成信号有效。")
     elif avg <= -0.5 and rate >= 60:
         note = "大盘走弱环境下信号仍保持较高胜率，策略抗跌性较好。"
     elif avg >= 0.5 and rate >= 55:
@@ -2601,7 +2652,9 @@ def _success_table_lines(stats, with_stock=False):
         lines.append("> ── 按标的 ──")
         lines += _kv_rows([(k, f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})")
                            for k, v in stocks[:8]])
-    lines.append("> 口径：买收盘价高于信号价=成功、卖低于=成功，持平单列")
+    lines.append("> 口径：剔除大盘同涨同跌，买跑赢/卖跑输当日平均=成功，持平单列"
+                 if stats.get("excess") else
+                 "> 口径：买收盘价高于信号价=成功、卖低于=成功，持平单列")
     return lines
 
 
@@ -2655,7 +2708,13 @@ def _build_report_payload(report_type, now, start, end, period_name, records,
             for label, b in (("买入", stats["side"]["买"]), ("卖出", stats["side"]["卖"]),
                              ("黄金级", stats["grade"]["黄金"]), ("普通级", stats["grade"]["普通"])):
                 rows.append([_cell(label), _cell(_success_rate(b)[0], _rate_color(b))])
-        secs.append({"kind": "table", "title": "成功率（收盘价 vs 信号价）", "cols": 2, "rows": rows})
+        secs.append({"kind": "table", "title": (
+            "成功率（超额·剔除大盘）" if stats.get("excess") else "成功率（收盘价 vs 信号价）"),
+            "cols": 2, "rows": rows})
+        if stats.get("excess"):
+            secs.append({"kind": "note", "title": "口径说明", "lines": [
+                "买入跑赢当日全体信号平均涨跌 / 卖出跑输算成功，剔除大盘同涨同跌的偏差",
+                "例如普涨日不再因「卖出后仍上涨」把卖点全部误判为失败"]})
         # 按信号类型（每 3 组一行，4 列：名/率/名/率/名/率 实为6列，用 cols=3 每组两格）
         sig_sorted = [(k, v) for k, v in stats["signal"].items()
                       if v["ok"] + v["bad"] + v["flat"] > 0]
@@ -2718,14 +2777,18 @@ def _build_report_payload(report_type, now, start, end, period_name, records,
             rate = _rate_num(stats["total"])
             avg = sum(x["chg"] for x in idxs) / len(idxs) if idxs else 0
             if rate is not None:
+                is_ex = bool(stats.get("excess"))
+                rate_word = "超额胜率" if is_ex else "信号胜率"
                 if avg >= 0.5 and rate < 50:
-                    note_lines.append("大盘偏强但信号胜率偏低，建议复核信号质量，别把普涨当成信号有效。")
+                    note_lines.append(
+                        f"大盘偏强但{rate_word}偏低，因已剔除大盘因素，值得复核信号质量。"
+                        if is_ex else "大盘偏强但信号胜率偏低，建议复核信号质量，别把普涨当成信号有效。")
                 elif avg <= -0.5 and rate >= 60:
-                    note_lines.append("大盘走弱环境下信号仍保持较高胜率，策略抗跌性较好。")
+                    note_lines.append(f"大盘走弱环境下信号{rate_word}仍较高，策略抗跌性较好。")
                 elif avg >= 0.5 and rate >= 55:
-                    note_lines.append("信号胜率与大盘走强形成共振，表现符合预期。")
+                    note_lines.append(f"信号{rate_word}与大盘走强形成共振，表现符合预期。")
                 elif avg <= -0.5 and rate < 45:
-                    note_lines.append("大盘走弱叠加信号胜率偏低，建议减少操作、等待企稳。")
+                    note_lines.append(f"大盘走弱叠加信号{rate_word}偏低，建议减少操作、等待企稳。")
                 else:
                     note_lines.append("大盘震荡，信号表现中性，维持现有参数观察。")
         if note_lines:
