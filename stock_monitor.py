@@ -406,6 +406,9 @@ REPORT_CLOSE_DAYS = _env_int("REPORT_CLOSE_DAYS", 60)   # 收盘价历史保留�
 REPORT_SUCCESS_EXCESS = env("REPORT_SUCCESS_EXCESS", "1") != "0"
 # 超额口径的「持平」带宽（±百分比）；低于此幅度不计入成败分母，避免均值附近噪音。
 REPORT_SUCCESS_FLAT_PCT = _env_float("REPORT_SUCCESS_FLAT_PCT", 0.05)
+# 时段胜率表（2026-12-11）：周报/月报里按触发时段分组统计买卖成功率，便于逐周累积证据
+# 观察「上午尾盘卖出偏弱 / 14:00-14:30 买入偏强」是否稳定，不作为调参依据。设 0 关闭。
+REPORT_TIME_SLOT = env("REPORT_TIME_SLOT", "1") != "0"
 # 明细默认不展示（2026-12-10 起只出统计+成功率，周报额外给优化建议）；
 # 设 REPORT_SHOW_DETAIL=1 恢复旧的逐条明细分页行为。
 REPORT_SHOW_DETAIL = env("REPORT_SHOW_DETAIL", "0") == "1"
@@ -2350,6 +2353,31 @@ def _success_rate(b):
     return (f"{b['ok'] / denom * 100:.1f}%" if denom else "--"), denom
 
 
+# 时段切分（2026-12-11）：与回测脚本 backtest_gold_opt.py 的口径一致，便于对照。
+# 11:30-13:00 为午休不产生信号；跨午休按上/下午两段归属。
+TIME_SLOTS = [
+    ("09:30-10:00", "0930", "1000"),
+    ("10:00-10:30", "1000", "1030"),
+    ("10:30-11:00", "1030", "1100"),
+    ("11:00-11:30", "1100", "1130"),
+    ("13:00-14:00", "1300", "1400"),
+    ("14:00-14:30", "1400", "1430"),
+    ("14:30-15:00", "1430", "1500"),
+]
+
+
+def _slot_of(hhmm):
+    """把 HHMM 字符串映射到时段标签，无法识别返回 None。"""
+    s = str(hhmm or "").strip()
+    if len(s) < 4 or not s[:4].isdigit():
+        return None
+    t = s[:4]
+    for label, lo, hi in TIME_SLOTS:
+        if lo <= t < hi:
+            return label
+    return None
+
+
 def _report_success_stats(records, close_map, excess=None):
     """判定每条信号的成败，返回各维度汇总。
 
@@ -2385,14 +2413,19 @@ def _report_success_stats(records, close_map, excess=None):
     by_side = {"买": bucket(), "卖": bucket()}
     by_grade = {"黄金": bucket(), "普通": bucket()}
     by_signal, by_stock = {}, {}
+    # 时段×方向统计（周报/月报展示用；无时段信息的信号不计入）
+    by_slot = {label: {"买": bucket(), "卖": bucket()} for label, _, _ in TIME_SLOTS}
 
     for x, close, price, valid, pct in prepared:
         side = "买" if x.get("side") == "buy" else "卖"
         sig = x.get("signal", "?")
         stock = x.get("stock", "?")
+        slot = _slot_of(x.get("hhmm"))
         buckets = [total, by_side[side], by_grade[_signal_grade(x)],
                    by_signal.setdefault(sig, bucket()),
                    by_stock.setdefault(stock, bucket())]
+        if slot is not None:
+            buckets.append(by_slot[slot][side])
         if not valid:
             for b in buckets:
                 b["unknown"] += 1
@@ -2412,7 +2445,7 @@ def _report_success_stats(records, close_map, excess=None):
         for b in buckets:
             b[key] += 1
     return {"total": total, "side": by_side, "grade": by_grade,
-            "signal": by_signal, "stock": by_stock,
+            "signal": by_signal, "stock": by_stock, "slot": by_slot,
             "excess": bool(excess)}
 
 
@@ -2658,6 +2691,27 @@ def _success_table_lines(stats, with_stock=False):
     return lines
 
 
+def _slot_table_lines(stats):
+    """时段胜率表（钉钉伪表格）：每个时段一行，买/卖两列的胜率(样本数)。
+    只展示有可判定信号的时段，供逐周累积证据、观察时段规律，不作调参依据。"""
+    by_slot = stats.get("slot") or {}
+    pairs = []
+    for label, _, _ in TIME_SLOTS:
+        cell = by_slot.get(label)
+        if not cell:
+            continue
+        buy, sell = cell["买"], cell["卖"]
+        bn = buy["ok"] + buy["bad"] + buy["flat"]
+        sn = sell["ok"] + sell["bad"] + sell["flat"]
+        if bn + sn <= 0:
+            continue
+        pairs.append((label,
+                      f"买 {_success_rate(buy)[0]}({bn})　卖 {_success_rate(sell)[0]}({sn})"))
+    if not pairs:
+        return []
+    return [f"**━━━ 时段胜率（观察项，勿据此调参）━━━**"] + _kv_rows(pairs, cols=1)
+
+
 def _advice_table_lines(stats, period_name="本期"):
     """优化建议表格化：引用块逐条列出。"""
     return ["**━━━ 优化建议 ━━━**"] + ["> " + s.lstrip("- ")
@@ -2747,6 +2801,27 @@ def _build_report_payload(report_type, now, start, end, period_name, records,
         if st_rows:
             secs.append({"kind": "table", "title": "按标的（成功率/次数）",
                          "cols": 6, "rows": st_rows})
+        # 时段胜率表（仅周报/月报，日内的单日样本无观察价值）
+        if REPORT_TIME_SLOT and report_type in ("weekly", "monthly"):
+            slot_rows = []
+            by_slot = stats.get("slot") or {}
+            for label, _, _ in TIME_SLOTS:
+                cell = by_slot.get(label)
+                if not cell:
+                    continue
+                buy, sell = cell["买"], cell["卖"]
+                bn = buy["ok"] + buy["bad"] + buy["flat"]
+                sn = sell["ok"] + sell["bad"] + sell["flat"]
+                if bn + sn <= 0:
+                    continue
+                slot_rows.append([
+                    _cell(label, "gray", True),
+                    _cell(f"买 {_success_rate(buy)[0]} ({bn})", _rate_color(buy)),
+                    _cell(f"卖 {_success_rate(sell)[0]} ({sn})", _rate_color(sell)),
+                ])
+            if slot_rows:
+                secs.append({"kind": "table", "title": "时段胜率（观察项·勿据此调参）",
+                             "cols": 3, "rows": slot_rows})
         # 优化建议（日报/周报/月报统一输出）
         adv = [s.lstrip("- ") for s in _advice_lines(stats, period_name)[1:]]
         if adv:
@@ -2906,6 +2981,10 @@ def run_report(report_type, now):
                                       ("涉及标的", f"{len(stocks)} 只")])
         if stats:
             lines += [""] + _success_table_lines(stats, with_stock=True)
+            if REPORT_TIME_SLOT and report_type in ("weekly", "monthly"):
+                slot_lines = _slot_table_lines(stats)
+                if slot_lines:
+                    lines += [""] + slot_lines
         # 大盘数据只取一次，文字版和图片版共用（原先两次请求让周报慢约45秒）
         ctx_for_image = None
         if REPORT_MARKET_ANALYSIS:
