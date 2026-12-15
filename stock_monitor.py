@@ -3320,7 +3320,7 @@ def main():
     now_text = f"{now:%Y-%m-%d %H:%M:%S} (UTC+8)"
 
     # ① 买卖信号最高优先级：本轮全部信号合并成一条钉钉，先于其它合并提醒发出。
-    sig_title = f"【买卖提醒·最高优先级】{DINGTITLE}"
+    sig_title = f"【BS提醒·最高优先级】{DINGTITLE}"
     sig_src = source + (f"＋{sig_source}" if sig_source else "")
     signal_ok = True
     if sig_lines:
@@ -3357,7 +3357,7 @@ def main():
     #    不和板块/人气/概念混推。可由 NORMAL_SIGNAL_SOLO=0 回退并入合并提醒。
     normal_ok = True
     if normal_lines and NORMAL_SIGNAL_SOLO:
-        normal_title = f"【普通买卖点】{DINGTITLE}"
+        normal_title = f"【普通BS点】{DINGTITLE}"
         mention = mention_prefix(normal_lines)
         normal_text = (f"### {normal_title}\n\n"
                        + mention
