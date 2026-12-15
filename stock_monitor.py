@@ -223,6 +223,11 @@ LEVEL_FORCE = env("LEVEL_FORCE") == "1"
 LEVEL_ALERT = env("LEVEL_ALERT", "0") == "1"
 # 分时买/卖信号里是否继续显示压力/支撑（默认显示；设 0 完全不出现在钉钉里）
 LEVEL_SHOW_IN_SIGNAL = env("LEVEL_SHOW_IN_SIGNAL", "1") != "0"
+# 阻力位逼近提醒（2026-12-15 新增）：被@标的冲高逼近当日压力位、但未触发正式
+# 卖出信号时，补一条【阻力预警·留意S点】并入最高优先级 BS 提醒，避免像长白山
+# 12-14 那样冲高到压力位却没出卖点、错过减仓时机。仅对 MENTION_STOCKS 生效。
+# RESIST_NEAR_ALERT=0 可整体关闭；RESIST_NEAR_PCT=接近阈值百分比（默认1%即差1%内提醒）。
+RESIST_NEAR_ALERT = env("RESIST_NEAR_ALERT", "1") != "0"
 
 
 def _env_int(name, default):
@@ -231,6 +236,17 @@ def _env_int(name, default):
         return int(float(env(name, str(default))))
     except (ValueError, TypeError):
         return default
+
+
+def _env_float(name, default):
+    """读取浮点型环境变量，非法值回退默认值"""
+    try:
+        return float(env(name, str(default)))
+    except (ValueError, TypeError):
+        return default
+
+
+RESIST_NEAR_PCT = _env_float("RESIST_NEAR_PCT", 1.0)
 
 
 # 压力支撑位（角色互换算法）：扫描 max(LEVEL_LOOKBACK*3, 60) 日的摆动高低点，
@@ -687,7 +703,7 @@ def load_state():
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
                 "close_prices", "last_check",
                 "sig_levels", "sector_prev", "concept_prev", "hot_rank_prev", "sentiment_fired",
-                "sentiment_index_hist", "sentiment_breadth_cache"):
+                "sentiment_index_hist", "sentiment_breadth_cache", "resist_near"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
     for key in ("hot_prev", "sector_top", "concept_top", "signal_log"):
@@ -1116,6 +1132,85 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
             dest = bucket_out if bucket_out is not None else target
             dest.append(line)
     return hits, pending, "/".join(dict.fromkeys(sources))
+
+
+# SECTION: 阻力位逼近预警（被@标的专用）
+def check_resist_near(rules, state, now, prices, changes):
+    """被@标的冲高逼近当日压力位、但当天尚未触发任何卖出信号时的补充预警。
+
+    - 范围：仅 MENTION_STOCKS（默认长白山/株冶集团/中国稀土/德福科技）。
+    - 触发：现价落在当日压力位 ±RESIST_NEAR_PCT%（默认1%）区间内。
+    - 去重：按"进入区间"边缘触发——上次不在区间、这次进区间才报一次；离开区间
+      后状态复位，下次再冲进区间会再报，实现"每次冲高都提示"且不每轮刷屏。
+    - 抑制：当天 signal_log 里该股已有卖出信号则跳过（正式卖出信号已提示过）。
+    - 状态存 state['resist_near']（按日期作废），推送失败由调用方回滚。
+
+    返回 (lines, new_flags)：lines 由调用方并入 sig_lines（最高优先级 BS 提醒），
+    new_flags 是本轮结束时应写入的每只票"是否处于逼近区"状态。
+    """
+    if not RESIST_NEAR_ALERT or not MENTION_STOCKS:
+        return [], {}
+    today_str = now.strftime("%Y-%m-%d")
+    prev_flags = state.get("resist_near", {}) if state.get("resist_near_date") == today_str else {}
+    # 当天已触发过卖出信号的标的（黄金/超强/普通卖点都算），不再补"逼近"预警
+    sold = {x.get("code") for x in state.get("signal_log", [])
+            if x.get("date") == today_str and x.get("side") == "sell"}
+
+    new_flags = {}
+    lines = []
+    for r in rules:
+        code, name = r["code"], r["name"]
+        if not any(s == name or s == code for s in MENTION_STOCKS):
+            continue
+        price = (prices or {}).get(code)
+        if price is None or price <= 0:
+            new_flags[code] = bool(prev_flags.get(code))   # 数据缺失不重置边缘状态
+            continue
+        # 压力位：当日动态阈值优先，其次分时提示已缓存的，最后现场算并缓存
+        lv = None
+        dyn = state.get("dyn_levels", {}) if state.get("dyn_date") == today_str else {}
+        lv = dyn.get(code)
+        if not lv:
+            cur = state.get("sig_levels", {}) if state.get("sig_date") == today_str else {}
+            lv = cur.get(code)
+        if not lv:
+            try:
+                got = calc_support_resistance([r], {code: price}, now)
+                lv = got.get(code)
+                if lv:
+                    if state.get("sig_date") != today_str:
+                        state["sig_levels"] = {}
+                        state["sig_date"] = today_str
+                    state["sig_levels"][code] = lv
+            except Exception as e:
+                log(f"  {name}({code}) 阻力预警压力位计算异常：{type(e).__name__}: {e}")
+        pressure = (lv or {}).get("high")
+        if not pressure or pressure <= 0:
+            new_flags[code] = bool(prev_flags.get(code))   # 无压力位不重置边缘状态
+            continue
+
+        gap = (price / pressure - 1) * 100
+        in_zone = abs(gap) <= RESIST_NEAR_PCT
+        was = bool(prev_flags.get(code))
+        new_flags[code] = in_zone
+        if not in_zone or was:
+            continue
+        if code in sold:
+            log(f"  -> {name}({code}) 当日已触发卖出信号，跳过阻力预警")
+            continue
+        chg = (changes or {}).get(code)
+        chg_txt = f"，{chg:+.2f}%" if chg is not None else ""
+        # 触发口径与展示口径统一用现价：股价冲进压力位 ±1% 那一刻的价格，
+        # 既自洽又能配合边缘实现「每次冲高都提示」（回落离开后再冲进来再报）。
+        line = (
+            f"- {fmt_stock(name, code)} {fmt_type('阻力预警·留意S点')} "
+            f"冲高 **{price:.2f}**，逼近压力 **{pressure:.2f}**（{gap:+.1f}%），"
+            f"未触发卖出信号，留意冲高回落{chg_txt}"
+        )
+        lines.append(line)
+        log(f"  -> 触发阻力预警：{name}({code}) 现价{price:.2f} 压力{pressure:.2f} "
+            f"距{gap:+.1f}% 当日无卖出信号")
+    return lines, new_flags
 
 
 # SECTION: 个股盘中异动（急涨急跌 + 放量异动）
@@ -3215,6 +3310,23 @@ def main():
         normal_fired_keys = set()
         state["fired"] = fired_before  # 避免留下「已标记却没推送」的半个状态
 
+    # 阻力位逼近预警：并入最高优先级 BS 提醒（正文含名单股票名会自动 @邹国威）。
+    # 边缘状态跟随最高优先级那条推送成功与否提交/回滚，避免漏报或反复报。
+    resist_before = dict(state.get("resist_near", {}))
+    resist_lines = []
+    resist_flags = dict(resist_before)
+    try:
+        resist_lines, resist_flags = check_resist_near(
+            rules, state, now, prices, SNAPSHOT_CHANGES)
+        if resist_lines:
+            sig_lines.extend(resist_lines)
+        # 边缘状态无条件推进（含「离开区间」复位）：有预警且推送失败时在尾部回滚
+        state["resist_near"] = resist_flags
+        state["resist_near_date"] = now.strftime("%Y-%m-%d")
+    except Exception as e:
+        log(f"阻力位逼近预警异常（不影响其它信号）：{type(e).__name__}: {e}")
+        state["resist_near"] = resist_before
+
     # 个股盘中异动：5分钟急涨急跌 + 放量异动（复用上面的分钟线与行情快照）
     move_source = ""
     try:
@@ -3442,6 +3554,10 @@ def main():
         log("其它提醒推送失败，已回滚对应触发状态，下一轮将重试")
     if sig_lines and not signal_ok:
         log("买卖提醒推送失败，已回滚本轮信号去重与游标，下一轮将重推")
+    if resist_lines and not signal_ok:
+        # 阻力预警并入最高优先级那条推送；失败则回滚逼近状态，下一轮重新判断
+        state["resist_near"] = resist_before
+        log("阻力位预警推送失败，已回滚逼近状态，下一轮将重试")
     if normal_lines and not normal_ok:
         log("普通买卖点推送失败，已回滚其去重键与游标，下一轮将重推")
     if (not signal_ok or not normal_ok or not other_ok) and not WEBHOOK:
