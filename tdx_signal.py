@@ -767,9 +767,13 @@ def analyze(bars):
                 add("普通卖点", "sell", "cross",
                     f"现价跌破阻力线（上轨 {_fmt(r, 3)}），" + base)
 
+        # resist 与「普通卖点（跌破阻力线）」同源同一条上轨，带出供阻力预警复用：
+        # 预警判定「现价逼近阻力线但未跌破」时必须用这条线，而不是日线压力位。
+        # RESISTANCE_SELL_ENABLED=0 时 resist 为 None，此处容错输出 None。
         out.append({"ts": b["ts"], "date": b["date"],
                     "hhmm": b["ts"][8:10] + ":" + b["ts"][10:12],
                     "close": c, "trend": t, "mid": m, "g": G[i],
+                    "resist": (resist[i] if resist else None),
                     "absorb": absorb[i], "distrib": distrib[i],
                     "signals": signals})
     return out
