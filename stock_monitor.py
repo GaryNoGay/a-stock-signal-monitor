@@ -432,6 +432,10 @@ REPORT_SUCCESS_FLAT_PCT = _env_float("REPORT_SUCCESS_FLAT_PCT", 0.05)
 # 时段胜率表（2026-12-11）：周报/月报里按触发时段分组统计买卖成功率，便于逐周累积证据
 # 观察「上午尾盘卖出偏弱 / 14:00-14:30 买入偏强」是否稳定，不作为调参依据。设 0 关闭。
 REPORT_TIME_SLOT = env("REPORT_TIME_SLOT", "1") != "0"
+# 按标的榜数量（2026-12-15）：日报/周报/月报「按标的」榜从前12扩大到20。
+# 4 只 @名单票单独成组展示且不受数量截断（信号少的重点票也保证出现）。
+# 设 0 回退旧行为（榜取前12、无单独分组）。
+REPORT_STOCK_TOPN = _env_int("REPORT_STOCK_TOPN", 20) or 12
 # 明细默认不展示（2026-12-10 起只出统计+成功率，周报额外给优化建议）；
 # 设 REPORT_SHOW_DETAIL=1 恢复旧的逐条明细分页行为。
 REPORT_SHOW_DETAIL = env("REPORT_SHOW_DETAIL", "0") == "1"
@@ -2554,8 +2558,30 @@ def _report_success_stats(records, close_map, excess=None):
             "excess": bool(excess)}
 
 
+def _stock_groups(stats):
+    """把按标的统计拆成 (重点@名单组, 其它组)，各按可判定次数降序。
+
+    @名单票（MENTION_STOCKS，默认长白山/株冶集团/中国稀土/德福科技）单独成组，
+    且不受 TopN 截断——即便当天信号少也能在报告里看到，避免被热门标的挤出榜。
+    返回 [(name, bucket), ...]，bucket 结构与 stats["stock"] 一致。
+    """
+    pairs = sorted(stats.get("stock", {}).items(),
+                   key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"],
+                   reverse=True)
+    mention_names = tuple(x for x in MENTION_STOCKS if x)
+    def _is_mention(name):
+        return any(s == name or s in name or name in s for s in mention_names)
+    mention = [(k, v) for k, v in pairs if _is_mention(k)]
+    other = [(k, v) for k, v in pairs if not _is_mention(k)]
+    topn = REPORT_STOCK_TOPN if REPORT_STOCK_TOPN > 0 else 12
+    if REPORT_STOCK_TOPN <= 0:
+        # 回退旧行为：不分组，全部按次数取前12
+        return [], pairs[:12]
+    return mention, other[:topn]
+
+
 def _success_lines(stats, with_stock=False):
-    """成功率统计行。with_stock=True 时附按标的 Top8（次数+成功率）。"""
+    """成功率统计行。with_stock=True 时附按标的榜（次数+成功率）。"""
     t = stats["total"]
     rate, denom = _success_rate(t)
     caliber = ("> 口径：剔除大盘同涨同跌——买入跑赢当日平均/卖出跑输当日平均算成功，持平单列"
@@ -2581,11 +2607,15 @@ def _success_lines(stats, with_stock=False):
             f"{k} {_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})"
             for k, v in sigs[:10]))
     if with_stock:
-        stocks = sorted(stats["stock"].items(),
-                        key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"], reverse=True)
-        lines.append("- 按标的：" + "、".join(
-            f"{k} {_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})"
-            for k, v in stocks[:8]))
+        mention, other = _stock_groups(stats)
+        if mention:
+            lines.append("- 重点@名单：" + "、".join(
+                f"{k} {_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})"
+                for k, v in mention))
+        if other:
+            lines.append(f"- 按标的（前{REPORT_STOCK_TOPN if REPORT_STOCK_TOPN > 0 else 12}）：" + "、".join(
+                f"{k} {_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})"
+                for k, v in other))
     return lines
 
 
@@ -2785,11 +2815,16 @@ def _success_table_lines(stats, with_stock=False):
         lines += _kv_rows([(k, f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})")
                            for k, v in sigs[:10]])
     if with_stock:
-        stocks = sorted(stats["stock"].items(),
-                        key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"], reverse=True)
-        lines.append("> ── 按标的 ──")
-        lines += _kv_rows([(k, f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})")
-                           for k, v in stocks[:8]])
+        mention, other = _stock_groups(stats)
+        if mention:
+            lines.append("> ── 重点@名单 ──")
+            lines += _kv_rows([(k, f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})")
+                               for k, v in mention])
+        if other:
+            topn = REPORT_STOCK_TOPN if REPORT_STOCK_TOPN > 0 else 12
+            lines.append(f"> ── 按标的（前{topn}）──")
+            lines += _kv_rows([(k, f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})")
+                               for k, v in other])
     lines.append("> 口径：剔除大盘同涨同跌，买跑赢/卖跑输当日平均=成功，持平单列"
                  if stats.get("excess") else
                  "> 口径：买收盘价高于信号价=成功、卖低于=成功，持平单列")
@@ -2891,20 +2926,30 @@ def _build_report_payload(report_type, now, start, end, period_name, records,
                 sig_rows.append(row)
             secs.append({"kind": "table", "title": "按信号类型（成功率/次数）",
                          "cols": 6, "rows": sig_rows})
-        # 按标的（日报/周报/月报统一输出）
-        st_sorted = sorted(stats["stock"].items(),
-                           key=lambda kv: kv[1]["ok"] + kv[1]["bad"] + kv[1]["flat"],
-                           reverse=True)
+        # 按标的（日报/周报/月报统一输出）：@名单票单独一组 + 其余按次数前 N
+        mention_pairs, other_pairs = _stock_groups(stats)
+        m_rows = []
+        for i in range(0, len(mention_pairs), 3):
+            row = []
+            for k, v in mention_pairs[i:i + 3]:
+                row += [_cell(k, "red", True),
+                        _cell(f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})",
+                              _rate_color(v))]
+            m_rows.append(row)
+        if m_rows:
+            secs.append({"kind": "table", "title": "重点@名单（成功率/次数）",
+                         "cols": 6, "rows": m_rows})
         st_rows = []
-        for i in range(0, min(len(st_sorted), 12), 3):
-            group = st_sorted[i:i + 3]
+        for i in range(0, len(other_pairs), 3):
+            group = other_pairs[i:i + 3]
             row = []
             for k, v in group:
                 row += [_cell(k), _cell(f"{_success_rate(v)[0]}({v['ok'] + v['bad'] + v['flat']})",
                                         _rate_color(v))]
             st_rows.append(row)
         if st_rows:
-            secs.append({"kind": "table", "title": "按标的（成功率/次数）",
+            topn_label = REPORT_STOCK_TOPN if REPORT_STOCK_TOPN > 0 else 12
+            secs.append({"kind": "table", "title": f"按标的·前{topn_label}（成功率/次数）",
                          "cols": 6, "rows": st_rows})
         # 时段胜率表（仅周报/月报，日内的单日样本无观察价值）
         if REPORT_TIME_SLOT and report_type in ("weekly", "monthly"):
@@ -3081,11 +3126,18 @@ def run_report(report_type, now):
     grades = Counter(_signal_grade(x) for x in records)
     sigs = Counter(x.get("signal", "?") for x in records)
     stocks = Counter(x.get("stock", "?") for x in records)
+    _topn = REPORT_STOCK_TOPN if REPORT_STOCK_TOPN > 0 else 12
+    _mention_named = [n for n in MENTION_STOCKS if n]
     base_stats = ["#### 统计",
                   f"- 方向：买入 **{sides.get('买', 0)}** 条 / 卖出 **{sides.get('卖', 0)}** 条｜"
                   f"分级：黄金 **{grades.get('黄金', 0)}** / 普通 **{grades.get('普通', 0)}**",
                   "- 按信号：" + "、".join(f"{k} {v}" for k, v in sigs.most_common()),
-                  "- 按标的：" + "、".join(f"{k} {v}" for k, v in stocks.most_common(8))]
+                  "- 重点@名单：" + "、".join(
+                      f"{n} {stocks[n]}" for n in _mention_named if n in stocks)]
+    _others = [(k, v) for k, v in stocks.most_common()
+               if not any(s == k or s in k or k in s for s in _mention_named)]
+    base_stats.append("- 按标的（前%d）：" % _topn + "、".join(
+        f"{k} {v}" for k, v in _others[:_topn]))
 
     header_lines = [f"### {title}", "",
                     f"**{period_name}（{start} ~ {end}）共 {len(records)} 条买卖信号**", ""]

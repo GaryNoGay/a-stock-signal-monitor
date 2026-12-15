@@ -273,6 +273,8 @@ jobs:
           REPORT_SUCCESS_FLAT_PCT: ${{ secrets.REPORT_SUCCESS_FLAT_PCT }}
           # 时段胜率表（周报/月报）：设 0 关闭
           REPORT_TIME_SLOT: ${{ secrets.REPORT_TIME_SLOT }}
+          # 按标的榜数量（默认20，4只@名单票单独置顶成组）；设 0 回退前12且不分组
+          REPORT_STOCK_TOPN: ${{ secrets.REPORT_STOCK_TOPN }}
           # 报告图片：渲染表格 PNG 传到公开仓库，钉钉 markdown 用 ![](url) 内嵌。
           # 需配 REPORT_IMAGE_TOKEN（有公开仓库写权限的 PAT）；设 REPORT_IMAGE_ENABLED=0 关图片只用文字。
           REPORT_IMAGE_ENABLED: ${{ secrets.REPORT_IMAGE_ENABLED }}
