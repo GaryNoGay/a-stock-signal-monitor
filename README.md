@@ -19,6 +19,7 @@
 > **时段胜率表（2026-12-11）**：周报/月报额外按触发时段（09:30-10:00 / … / 14:30-15:00 共 7 段）分组展示买卖成功率与样本数，供逐周累积证据、观察「上午尾盘卖出偏弱 / 14:00-14:30 买入偏强」是否稳定——**仅观察、不据此调参**；`REPORT_TIME_SLOT=0` 关闭。日报单日样本无观察价值，不含此表。
 > **表格图片（2026-12-10）**：报告默认渲染成一张表格化 PNG，钉钉 markdown 用 `![](图片URL)` 内嵌（webhook 不支持 image 消息，只能外链）；生成后传到公开仓库 `reports/` 目录。渲染/上传失败自动降级回下方文字表格。
 > 需要在 workflow 配 `REPORT_IMAGE_TOKEN`（有公开仓库写权限的 PAT）；`REPORT_IMAGE_REPO`（默认 `GaryNoGay/zouguowei`）、`REPORT_IMAGE_BRANCH`（默认 `master`）、`REPORT_IMAGE_ENABLED=0` 可关图片只用文字。图片 URL 走 `github.io` CDN（国内快），需该仓库已开启 GitHub Pages；`REPORT_IMAGE_TEXT_FALLBACK=0` 可不在图下附文字兜底。字体用仓库内 `assets/NotoSansSC-Regular.otf`（开源 OFL），仅报告运行时装 Pillow。
+> **上传后链接校验（2026-12-15）**：GitHub Pages 是异步构建，上传成功≠外链可访问，构建期间链接会短暂 404，直接推钉钉就是破图。故上传后默认轮询确认外链 HTTP 200 才发（`REPORT_IMAGE_WAIT_URL=0` 可关闭）；最长等待 `REPORT_IMAGE_WAIT_SECONDS`（默认 180 秒）、每 `REPORT_IMAGE_WAIT_INTERVAL`（默认 10 秒）探测一次。超时仍未就绪则本次**降级成文字表格**，保证报告可见。非 Pages 链接（raw）跳过校验。
 > **表格化排版（文字降级）**：钉钉 markdown 不支持原生表格（`|---|---|` 会原样显示成文字），故用「引用块 + 加粗 + `│` 分列」模拟表格，日报/周报/月报格式统一。
 > 成功率收盘价存 `state["close_prices"]`（`REPORT_CLOSE_DAYS=60` 天）：当天用实时价、历史缺失日用腾讯不复权日K补；`REPORT_SUCCESS_ENABLED=0` 可关闭。
 > `REPORT_MARKET_ANALYSIS=0` 关闭日报/周报/月报的大盘分析；`REPORT_SHOW_DETAIL=1` 恢复旧的逐条明细分页（此时 `REPORT_CHUNK_BYTES` 默认14000 调每页大小、`REPORT_DETAIL_MAX` 默认500 限制明细条数）。

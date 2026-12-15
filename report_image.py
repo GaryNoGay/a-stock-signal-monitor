@@ -239,6 +239,46 @@ def _pages_url(repo, path):
     return "https://{}.github.io/{}/{}".format(owner.lower(), name, path)
 
 
+def wait_url_ready(url, timeout=180, interval=10):
+    """上传后轮询外链，等 GitHub Pages 发布完成（HTTP 200 + 图片类型）再让调用方推送。
+
+    Pages 是异步构建：upload_png 成功只代表文件进了仓库，CDN 通常还要几十秒才发布，
+    期间链接是 404；钉钉 markdown 的 ![](url) 由客户端即时拉取，推送时若还是 404
+    就会显示破图（2026-12-15 日报曾因此失败）。探测带随机参数绕开 CDN 对 404 的缓存。
+    非 Pages 链接（如 raw）在国内网络下不可达，不代表钉钉端不可达，故跳过校验。
+
+    返回 (ready, note)：ready=True 表示链接已可用；note 为诊断摘要（写日志用）。
+    """
+    if not url:
+        return False, "空链接"
+    if "github.io/" not in url:
+        return True, "非 Pages 链接，跳过校验"
+    import time
+    deadline = time.monotonic() + max(1, int(timeout or 0))
+    gap = max(1, int(interval or 0))
+    last, tries = "未探测", 0
+    while True:
+        tries += 1
+        probe = url + ("&" if "?" in url else "?") + "t=" + str(int(time.time() * 1000))
+        try:
+            req = urllib.request.Request(
+                probe, headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                code = getattr(resp, "status", None) or resp.getcode()
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if code == 200:
+                    return True, "第{}次探测 HTTP 200 {}".format(tries, ctype)
+                last = "HTTP {}".format(code)
+        except urllib.error.HTTPError as e:
+            last = "HTTP {}".format(e.code)
+        except Exception as e:
+            last = "{}: {}".format(type(e).__name__, str(e)[:60])
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            return False, "等待 {}s 仍不可用（{}，共{}次探测）".format(timeout, last, tries)
+        time.sleep(min(gap, remain))
+
+
 def upload_png(png_bytes, filename, token, repo, branch="master", use_pages=True):
     """把 PNG 上传到公开仓库目录，返回 (图片URL, err)。同名文件先取 sha 覆盖。
 

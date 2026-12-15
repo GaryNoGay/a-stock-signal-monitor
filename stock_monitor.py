@@ -450,6 +450,12 @@ REPORT_IMAGE_ENABLED = env("REPORT_IMAGE_ENABLED", "1") != "0"
 REPORT_IMAGE_TEXT_FALLBACK = env("REPORT_IMAGE_TEXT_FALLBACK", "1") != "0"
 REPORT_IMAGE_REPO = env("REPORT_IMAGE_REPO", "GaryNoGay/zouguowei").strip()
 REPORT_IMAGE_BRANCH = env("REPORT_IMAGE_BRANCH", "master").strip() or "master"
+# 上传后轮询确认链接 HTTP 200 再发钉钉（2026-12-15 新增）：Pages 异步构建期间外链是 404，
+# 直接推会在钉钉里显示破图。超时未就绪则本次降级文字表格，至少保证报告可见。
+# REPORT_IMAGE_WAIT_URL=0 关闭校验（恢复旧行为）；WAIT_SECONDS 最长等待；WAIT_INTERVAL 探测间隔。
+REPORT_IMAGE_WAIT_URL = env("REPORT_IMAGE_WAIT_URL", "1") != "0"
+REPORT_IMAGE_WAIT_SECONDS = _env_int("REPORT_IMAGE_WAIT_SECONDS", 180)
+REPORT_IMAGE_WAIT_INTERVAL = _env_int("REPORT_IMAGE_WAIT_INTERVAL", 10)
 SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
                if c.strip()}
 
@@ -2971,8 +2977,10 @@ def _build_report_payload(report_type, now, start, end, period_name, records,
 
 
 def _push_report_image(title, payload, report_type, now, fallback_text=""):
-    """生成图片→上传公开仓库→发 ![](url) markdown；任何失败返回 False 走文字降级。
+    """生成图片→上传公开仓库→确认外链 200→发 ![](url) markdown；任何失败返回 False 走文字降级。
 
+    上传后默认轮询确认 Pages 外链已发布（HTTP 200）才发钉钉，避免构建期间破图；
+    REPORT_IMAGE_WAIT_URL=0 可关闭，WAIT_SECONDS/WAIT_INTERVAL 调等待时长与间隔。
     fallback_text 为文字版报告，附在图片下方作手机端图片加载失败时的兜底；
     REPORT_IMAGE_TEXT_FALLBACK=0 可不附（消息更短）。
     """
@@ -2998,6 +3006,19 @@ def _push_report_image(title, payload, report_type, now, fallback_text=""):
     if err or not raw_url:
         log(f"报告图片上传失败（降级文字）：{err}")
         return False
+    # 上传成功≠CDN 已发布：Pages 异步构建期间外链仍是 404，此时发钉钉就是破图。
+    # 轮询确认 200 再发；超时返回 False，由 run_report 降级成文字表格。
+    if REPORT_IMAGE_WAIT_URL and hasattr(report_image, "wait_url_ready"):
+        try:
+            ready, note = report_image.wait_url_ready(
+                raw_url, timeout=REPORT_IMAGE_WAIT_SECONDS,
+                interval=REPORT_IMAGE_WAIT_INTERVAL)
+        except Exception as e:
+            ready, note = False, f"校验异常：{type(e).__name__}: {e}"
+        if not ready:
+            log(f"报告图片链接未就绪（{note}），本次降级文字表格：{raw_url}")
+            return False
+        log(f"报告图片链接已就绪（{note}）")
     # 图片 markdown：标题 + 摘要 + 图片；下方附文字版作手机端图片加载失败的兜底
     brief = payload.get("subtitle", "")
     text = (f"### {title}\n\n{brief}\n\n"
