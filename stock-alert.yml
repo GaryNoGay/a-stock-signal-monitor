@@ -89,6 +89,14 @@ on:
           - 'daily'
           - 'weekly'
           - 'monthly'
+      strong_pick:
+        description: '强制推一次14:45强烈推荐（无视时段与去重，收盘后演示用 true）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -261,6 +269,12 @@ jobs:
           MOVE_FORCE: ${{ secrets.MOVE_FORCE }}
           # 只有手动运行选 force_run=true 才忽略交易时段；定时任务与 push 均按正常时段判断
           FORCE_RUN: ${{ github.event.inputs.force_run == 'true' && '1' || '' }}
+          # 14:45强烈推荐：由 strong_pick=true 强制触发；开关走 Secret 或代码默认
+          STRONG_PICK_FORCE: ${{ github.event.inputs.strong_pick == 'true' && '1' || '' }}
+          STRONG_PICK_ENABLED: ${{ secrets.STRONG_PICK_ENABLED }}
+          STRONG_PICK_TIME: ${{ secrets.STRONG_PICK_TIME }}
+          STRONG_PICK_N: ${{ secrets.STRONG_PICK_N }}
+          STRONG_PICK_LATEST_MIN: ${{ secrets.STRONG_PICK_LATEST_MIN }}
           # 收盘总结报告（由 cron-job 传 report_run 触发；报告分支不依赖交易时段）
           REPORT_RUN: ${{ github.event.inputs.report_run || '' }}
           SIGNAL_LOG_DAYS: ${{ secrets.SIGNAL_LOG_DAYS }}

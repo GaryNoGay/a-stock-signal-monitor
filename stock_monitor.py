@@ -315,6 +315,16 @@ CONCEPT_FORCE = env("CONCEPT_FORCE") == "1"      # 强制推一次概念前三�
 # 设 5 或 0 = 恢复每轮检查，设 10 = 隔轮检查。
 AUX_ALERT_MINUTES = _env_int("AUX_ALERT_MINUTES", 15)
 
+# 14:45「强烈推荐」：把当天三类跃升（人气跃升 / 板块跃升 / 概念跃升）点名的个股
+# 累积进 state["strong_pool"]，到点按涨幅挑前 N 只独立推一条，标题固定「强烈推荐」。
+# 候选池跨日作废、当天只推一次；池子不足时现场抓三类榜单头部补足（兼容上线首日）。
+# STRONG_PICK_FORCE=1 由 workflow_dispatch 强制跑一次（当天演示/测试用）。
+STRONG_PICK_ENABLED = env("STRONG_PICK_ENABLED", "1") != "0"
+STRONG_PICK_TIME = env("STRONG_PICK_TIME", "14:45")
+STRONG_PICK_N = _env_int("STRONG_PICK_N", 5) or 5
+STRONG_PICK_LATEST_MIN = _env_int("STRONG_PICK_LATEST_MIN", 30)  # 14:45 后最晚补推窗口（分钟）
+STRONG_PICK_FORCE = env("STRONG_PICK_FORCE") == "1"
+
 
 def _interval_due(state, key, minutes, now, force=False):
     """按「距上次实际检查是否满 minutes 分钟」判断是否到期。
@@ -710,14 +720,17 @@ def load_state():
             "signal_log": signal_log if isinstance(signal_log, list) else [],  # 买卖信号历史跨日保留
             "close_prices": close_prices if isinstance(close_prices, dict) else {},  # 收盘价跨日保留
             "last_check": last_check if isinstance(last_check, dict) else {},  # 降频检查时间跨日保留
+            "strong_pool": {},        # 14:45 强烈推荐候选池（当日三类跃升个股），跨日作废
+            "strong_pick_done": "",   # 强烈推荐当天是否已推送（防重复）
         }
     state.setdefault("date", today)
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
                 "close_prices", "last_check",
                 "sig_levels", "sector_prev", "concept_prev", "hot_rank_prev", "sentiment_fired",
-                "sentiment_index_hist", "sentiment_breadth_cache", "resist_near"):
+                "sentiment_index_hist", "sentiment_breadth_cache", "resist_near", "strong_pool"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
+    state.setdefault("strong_pick_done", "")
     for key in ("hot_prev", "sector_top", "concept_top", "signal_log"):
         if not isinstance(state.get(key), list):
             state[key] = []
@@ -1590,6 +1603,138 @@ def fetch_hot_list():
     return out
 
 
+# ── 14:45 强烈推荐：候选池累积 + 汇总推送 ─────────────────────────────
+def _pool_add(state, code, name, pct, source, now=None, sector=""):
+    """把跃升点名的个股累积进当天候选池 state['strong_pool']。
+
+    以代码去重，同一只票可能被多类跃升点名 → 累加来源标签、涨幅取最新一次。
+    剔除科创/北证/ST/B股（与板块领涨股同口径），涨幅缺失的不入池。
+    """
+    c = str(code or "").strip()
+    n = str(name or "").strip()
+    # 归一化成纯 6 位代码：个别源可能带 sh/sz 前缀，统一去掉再判排除与去重
+    if c[:2].lower() in ("sh", "sz", "bj"):
+        c = c[2:]
+    if not c or not n or _is_excluded_leader(c, n):
+        return
+    p = _num(pct)
+    if p is None:
+        return
+    pool = state.setdefault("strong_pool", {})
+    rec = pool.get(c) or {"n": n, "p": p, "src": [], "sec": [], "t": ""}
+    rec["n"] = n
+    rec["p"] = p
+    if source and source not in rec["src"]:
+        rec["src"].append(source)
+    if sector and sector not in rec["sec"]:
+        rec["sec"].append(sector)
+    if now is not None:
+        rec["t"] = f"{now:%H:%M}"
+    pool[c] = rec
+
+
+def _strong_pick_rows(state):
+    """把候选池按涨幅降序整理成 [(code, name, pct, sources, sectors), ...]。"""
+    pool = state.get("strong_pool") or {}
+    rows = []
+    for c, rec in pool.items():
+        if not isinstance(rec, dict):
+            continue
+        p = _num(rec.get("p"))
+        if p is None:
+            continue
+        rows.append((c, str(rec.get("n") or c), p,
+                     list(rec.get("src") or []), list(rec.get("sec") or [])))
+    rows.sort(key=lambda x: x[2], reverse=True)
+    return rows
+
+
+def _strong_pick_live_seed(state, now):
+    """候选池不足时，现场抓三类榜单头部补足（兼容上线首日无累积数据的情况）。
+
+    人气榜取前 HOT_TOP_N；行业/概念板块取涨幅前三的领涨股（复用 fetch 函数）。
+    抓到的一律以「榜单头部」来源入池，和跃升点名区分。
+    """
+    seeded = 0
+    try:
+        rows = fetch_hot_list()
+        for code, name, rate, rise, pop, concepts in rows[:HOT_TOP_N]:
+            _pool_add(state, code, name, rise, "人气榜头部", now)
+            seeded += 1
+    except Exception as e:
+        log(f"强烈推荐：人气榜兜底抓取失败（不影响其它）：{type(e).__name__}: {e}")
+    for board_type, tag in ((2, "板块头部"), (3, "概念头部")):
+        try:
+            rows = fetch_sector_ranks(board_type)
+            for code, name, pct, flow, up, down, leader in rows[:SECTOR_TOP_N]:
+                leaders = fetch_sector_leaders(code, SECTOR_LEADER_SHOW_N)
+                for item in leaders[:SECTOR_LEADER_SHOW_N]:
+                    _pool_add(state, item[2], item[0], item[1], tag, now, sector=name)
+                    seeded += 1
+        except Exception as e:
+            log(f"强烈推荐：{tag}兜底抓取失败（不影响其它）：{type(e).__name__}: {e}")
+    return seeded
+
+
+def run_strong_pick(state, now, force=False):
+    """14:45 汇总三类跃升个股，按涨幅挑前 N 只，标题「强烈推荐」独立推送。
+
+    时段：默认在 STRONG_PICK_TIME 到点后 STRONG_PICK_LATEST_MIN 分钟内执行；
+    用 state['strong_pick_done'] 保证当天只推一次。force=1（FORCE_RUN 或
+    STRONG_PICK_FORCE）无视时段与去重，便于当天演示/测试。
+    推送成功才标记完成；失败不标记，下一轮会重试。
+    """
+    if not STRONG_PICK_ENABLED and not force:
+        return [], ""
+    today = now.strftime("%Y-%m-%d")
+    if not force:
+        if state.get("strong_pick_done") == today:
+            return [], ""
+        try:
+            hh, mm = (int(x) for x in STRONG_PICK_TIME.split(":"))
+            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            delta = (now - target).total_seconds()
+            if delta < 0 or delta > STRONG_PICK_LATEST_MIN * 60:
+                return [], ""
+        except Exception:
+            return [], ""
+
+    rows = _strong_pick_rows(state)
+    if len(rows) < STRONG_PICK_N:
+        log(f"强烈推荐：候选池 {len(rows)} 只不足 {STRONG_PICK_N}，现场抓榜单补足")
+        _strong_pick_live_seed(state, now)
+        save_state(state)   # 兜底抓到的候选落库，避免重复请求
+        rows = _strong_pick_rows(state)
+    if not rows:
+        log("强烈推荐：三类跃升无可用个股，本次跳过")
+        return [], ""
+
+    picked = rows[:STRONG_PICK_N]
+    src_label = "东方财富板块轮动＋同花顺热榜"
+    now_text = f"{now:%Y-%m-%d %H:%M:%S} (UTC+8)"
+    lines = []
+    for i, (code, name, pct, sources, sectors) in enumerate(picked, 1):
+        tag = "/".join(sources) if sources else "跃升点名"
+        sec = f"，{'/'.join(sectors)}" if sectors else ""
+        lines.append(
+            f"{i}. {fmt_stock(name, code)} 涨幅 **{_fmt_pct(pct)}**"
+            f"（{tag}{sec}）"
+        )
+    text = ("### 强烈推荐\n\n"
+            f"**{today} 从人气/板块/概念跃升个股中精选 {len(picked)} 只（按当日涨幅）**\n\n"
+            + "\n".join(lines)
+            + f"\n\n> 涨幅为抓取时快照，非买入建议｜数据源：{src_label}｜{now_text}")
+    if KEYWORD and KEYWORD not in text:
+        text += f"\n\n<!-- {KEYWORD} -->"
+    ok = send_dingtalk("强烈推荐", text)
+    if ok:
+        state["strong_pick_done"] = today
+        log(f"强烈推荐：{len(picked)} 只推送成功")
+    else:
+        log("强烈推荐：推送失败，本次不标记，下一轮将重试")
+    return lines, src_label
+
+
 def run_hot(state, now):
     """热榜新面孔 + 人气排名跃升提醒。
 
@@ -1670,6 +1815,7 @@ def run_hot(state, now):
                 f"（↑{rise}位），涨幅 **{_fmt_pct(v['p'])}**"
             )
             log(f"人气飙升：{v['n']} 第{prank}→第{v['r']}名 ↑{rise}位")
+            _pool_add(state, code, v['n'], v['p'], "人气跃升", now)
 
     # 不直接写 state：新快照随消息一起返回，由 main 在推送成功时才提交，
     # 推送失败则丢弃，下一轮用旧快照重试，避免漏报。
@@ -2004,6 +2150,10 @@ def run_sector(state, now, mode="industry"):
             + (f"，领涨 {lead_text}" if lead_text else "")
         )
         log(f"{cfg['label']}跃升：{info['n']} {arrow} {desc}，领涨 {lead_text}")
+        # 把该跃升板块的领涨股累积进 14:45 强烈推荐候选池（复用已抓的 leader_cache，零新增请求）
+        for item in (leader_cache.get(code) or [])[:SECTOR_LEADER_SHOW_N]:
+            _pool_add(state, item[2], item[0], item[1], cfg['tag'] + "跃升", now,
+                      sector=info['n'])
 
     new_prev = {code: {"r": info["r"], "n": info["n"], "p": info["p"]}
                 for code, info in cur.items()}
@@ -3245,6 +3395,18 @@ def main():
                 return 0
         return run_report(REPORT_RUN, now)
 
+    # 14:45 强烈推荐强制分支：由 workflow_dispatch 传 strong_pick=true 触发，
+    # 无视交易时段与当天去重，只跑强推一条（便于收盘后演示/测试，不跑整轮常规监控）。
+    if STRONG_PICK_FORCE and not REPORT_RUN:
+        log("强制触发 14:45 强烈推荐（无视时段与去重）")
+        st = load_state()
+        try:
+            run_strong_pick(st, now, force=True)
+        except Exception as e:
+            log(f"强烈推荐异常：{type(e).__name__}: {e}")
+        save_state(st)
+        return 0
+
     rules = load_rules(RULES_RAW)
 
     # 先加载 state，把「连续入选自动加入」的标的并入监控队列（只盯分时信号）
@@ -3484,6 +3646,15 @@ def main():
             log(f"市场情绪异常（不影响其它信号）：{type(e).__name__}: {e}")
     else:
         log(f"本轮跳过市场情绪（每 {SENTIMENT_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
+
+    # 14:45 强烈推荐：三类跃升点名个股累积成候选池，到点按涨幅挑前 N 独立推一条。
+    # 独立推送、独立去重（state strong_pick_done），不与其它提醒混推。
+    strong_force = FORCE_RUN or STRONG_PICK_FORCE
+    strong_lines = []
+    try:
+        strong_lines, _ = run_strong_pick(state, now, force=strong_force)
+    except Exception as e:
+        log(f"强烈推荐异常（不影响其它信号）：{type(e).__name__}: {e}")
 
     normal_lines = normal_sell_lines + normal_buy_lines
     if not hits and not sig_lines and not normal_lines:
