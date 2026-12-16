@@ -196,7 +196,33 @@ DEFAULT_RULES = "\n".join([
     "sh603236,移远通信,,",
     "sz002472,双环传动,,",
 ])
-RULES_RAW = env("STOCK_RULES", DEFAULT_RULES)
+# 监控清单文件（2026-12-16 新增）：手机上用 GitHub App 编辑仓库内 watchlist.txt
+# 加/删一行即可增删监控标的，保存后下一次定时轮次自动生效，无需改代码或 Secret。
+# 优先级：watchlist.txt（有效行≥1）> Secret STOCK_RULES > 内置 DEFAULT_RULES。
+# 设 WATCHLIST_ENABLED=0 可完全回退到 Secret；设 WATCHLIST_FILE 可换文件名。
+WATCHLIST_ENABLED = env("WATCHLIST_ENABLED", "1") != "0"
+WATCHLIST_FILE = env("WATCHLIST_FILE", "watchlist.txt")
+
+
+def _read_watchlist(path):
+    """读仓库内清单文件，返回原文；文件不存在/为空/全是注释则 None（触发兜底）。"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    valid = [ln for ln in raw.splitlines()
+             if ln.strip() and not ln.strip().startswith("#")]
+    return raw if valid else None
+
+
+_WATCHLIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), WATCHLIST_FILE)
+_WATCHLIST_RAW = _read_watchlist(_WATCHLIST_PATH) if WATCHLIST_ENABLED else None
+RULES_SOURCE = f"文件 {WATCHLIST_FILE}" if _WATCHLIST_RAW else "Secret STOCK_RULES / 内置默认"
+RULES_RAW = _WATCHLIST_RAW if _WATCHLIST_RAW else env("STOCK_RULES", DEFAULT_RULES)
+
 STATE_FILE = env("STATE_FILE", "state.json")
 FORCE_RUN = env("FORCE_RUN") == "1"
 
@@ -3405,6 +3431,8 @@ def main():
         return 0
 
     rules = load_rules(RULES_RAW)
+    log(f"监控清单来源：{RULES_SOURCE}（{len(rules)} 只）"
+        + ("｜提示：未读到文件，已回退 Secret，请检查仓库内 " + WATCHLIST_FILE if not _WATCHLIST_RAW and WATCHLIST_ENABLED else ""))
 
     # 先加载 state，把「连续入选自动加入」的标的并入监控队列（只盯分时信号）
     # 规则关闭时（AUTO_ADD_ENABLED=0）不并入，彻底暂停；state 数据保留，重开可恢复。
