@@ -412,7 +412,7 @@ NORMAL_SIGNAL_SOLO = env("NORMAL_SIGNAL_SOLO", "1") != "0"
 # MENTION_MOBILES 逗号分隔手机号，顺序与 MENTION_TEXT 里的人对应；被@人必须在群内。
 MENTION_ENABLED = env("MENTION_ENABLED", "1") != "0"
 MENTION_STOCKS = tuple(x.strip() for x in env(
-    "MENTION_STOCKS", "长白山,株冶集团,中国稀土,德福科技"
+    "MENTION_STOCKS", "德福科技"
 ).replace("，", ",").split(",") if x.strip())
 MENTION_TEXT = env("MENTION_TEXT", "@邹国威")
 MENTION_MOBILES = tuple(x.strip() for x in env(
@@ -1169,7 +1169,7 @@ def check_resist_near(rules, state, now, prices, changes, bars_cache=None):
     补一条提醒，避免像长白山那样冲到阻力线附近却没收到任何提示。
     注意：这里刻意不用日线压力支撑位 calc_support_resistance——那是另一套算法。
 
-    - 范围：仅 MENTION_STOCKS（默认长白山/株冶集团/中国稀土/德福科技）。
+    - 范围：仅 MENTION_STOCKS（默认德福科技）。
     - 触发：现价落在分时阻力线 ±RESIST_NEAR_PCT%（默认1%）区间内。
     - 去重：按"进入区间"边缘触发——上次不在区间、这次进区间才报一次；离开区间
       后状态复位，下次再冲进区间会再报，实现"每次冲高都提示"且不每轮刷屏。
@@ -2711,7 +2711,7 @@ def _report_success_stats(records, close_map, excess=None):
 def _stock_groups(stats):
     """把按标的统计拆成 (重点@名单组, 其它组)，各按可判定次数降序。
 
-    @名单票（MENTION_STOCKS，默认长白山/株冶集团/中国稀土/德福科技）单独成组，
+    @名单票（MENTION_STOCKS，默认德福科技）单独成组，
     且不受 TopN 截断——即便当天信号少也能在报告里看到，避免被热门标的挤出榜。
     返回 [(name, bucket), ...]，bucket 结构与 stats["stock"] 一致。
     """
