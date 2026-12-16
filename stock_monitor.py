@@ -426,6 +426,28 @@ SIGNAL_SOLO_MERGE = env("SIGNAL_SOLO_MERGE", "1") != "0"
 # 下单买入）+ 普通卖点（跌破阻力线）合并成一条独立钉钉，不和板块/人气/概念混推。
 # 设 0 回退旧行为（普通信号并回最高优先级/合并提醒）。
 NORMAL_SIGNAL_SOLO = env("NORMAL_SIGNAL_SOLO", "1") != "0"
+# 买卖信号推送截止时刻（2026-12-16 新增，默认 14:55）：尾盘最后几分钟起不再推送
+# 任何买卖信号（最高优先级 BS 提醒 + 普通 BS 点 + 阻力线预警），避免临近收盘的
+# 信号打扰；设置后仍照常计算信号、写 signal_log、推进游标（收盘日报数据完整），
+# 只是把要发的买卖消息拦下来。其它提醒（板块/人气/强烈推荐/情绪等）与收盘报告不受影响。
+# 设空串或 "23:59" 等效关闭（恢复推到收盘）；格式 "HH:MM"。
+SIGNAL_PUSH_CUTOFF = env("SIGNAL_PUSH_CUTOFF", "14:55")
+
+
+def _signal_past_cutoff(now):
+    """判断当前时刻是否已过买卖信号推送截止点（含该分钟），用于尾盘静默。"""
+    raw = (SIGNAL_PUSH_CUTOFF or "").strip()
+    if not raw:
+        return False
+    try:
+        parts = raw.replace("：", ":").split(":")
+        hh, mm = int(parts[0]), int(parts[1])
+        return now.hour * 60 + now.minute >= hh * 60 + mm
+    except (ValueError, IndexError):
+        log(f"SIGNAL_PUSH_CUTOFF 格式无效（{raw}），视为不截断")
+        return False
+
+
 # 买卖提醒 @ 指定人（2026-12-10 新增，默认开）：买卖信号消息正文里只要出现
 # MENTION_STOCKS 任一标的，就在正文顶部插入 MENTION_TEXT（当前 @邹国威）。
 # MENTION_STOCKS 逗号分隔，名字或代码都行；MENTION_TEXT 为空则关闭插入。
@@ -3538,6 +3560,9 @@ def main():
     signal_fired_keys = set()
     normal_fired_keys = set()  # 普通买卖点的 fired 键，跟「普通买卖点」这条推送一起回滚
     fired_before_signal = dict(fired)
+    # 尾盘静默：过了 SIGNAL_PUSH_CUTOFF 只计算/记录买卖信号，不推送。
+    # 信号照常写 signal_log、照常推进游标与去重，收盘日报数据完整、次日正常重置。
+    signal_muted = _signal_past_cutoff(now)
     try:
         sig_hits, pending_cursors, sig_source = check_tdx_signals(
             rules, state, now, prices, SNAPSHOT_CHANGES, bars_out=bars_cache,
@@ -3558,7 +3583,10 @@ def main():
                 f"普通买卖点 {len(normal_lines)} 条"
                 f"{'独立推送' if NORMAL_SIGNAL_SOLO else '并入合并提醒'}")
         else:
-            hits.extend(sig_hits)
+            # 非独立通道（SIGNAL_SOLO_PUSH=0）时强信号并入其它提醒；
+            # 尾盘静默同样不并入，避免买卖信号从「其它提醒」漏出去。
+            if not signal_muted:
+                hits.extend(sig_hits)
     except Exception as e:
         log(f"分时信号检查异常（价格阈值不受影响）：{type(e).__name__}: {e}")
         pending_cursors = {}
@@ -3701,6 +3729,15 @@ def main():
         return 0
 
     now_text = f"{now:%Y-%m-%d %H:%M:%S} (UTC+8)"
+
+    # 尾盘静默（SIGNAL_PUSH_CUTOFF，默认 14:55）：到点后买卖信号照常计算、记入
+    # signal_log、推进游标与去重键（收盘报告数据完整），但清空待发内容不推送钉钉。
+    # 注意：不能靠「推送失败回滚」来实现，否则去重键/游标被回滚会导致下一轮反复重推。
+    if signal_muted and (sig_lines or normal_lines):
+        log(f"已过 {SIGNAL_PUSH_CUTOFF}，本轮 {len(sig_lines)} 条BS信号 + "
+            f"{len(normal_lines)} 条普通BS点静默不推送（信号已记录，日报不受影响）")
+        sig_lines = []
+        normal_lines = []
 
     # ① 买卖信号最高优先级：本轮全部信号合并成一条钉钉，先于其它合并提醒发出。
     sig_title = f"【BS提醒·最高优先级】{DINGTITLE}"
