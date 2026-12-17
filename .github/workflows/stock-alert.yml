@@ -290,6 +290,7 @@ jobs:
           WC_PICK_TIME: ${{ secrets.WC_PICK_TIME }}
           WC_PICK_TOP_N: ${{ secrets.WC_PICK_TOP_N }}
           WC_MAX_WEEKS: ${{ secrets.WC_MAX_WEEKS }}
+          WC_FUND_POOL: ${{ secrets.WC_FUND_POOL }}
           WC_PICK_FORCE: ${{ github.event.inputs.wc_pick == 'true' && '1' || '' }}
           # 收盘总结报告（由 cron-job 传 report_run 触发；报告分支不依赖交易时段）
           REPORT_RUN: ${{ github.event.inputs.report_run || '' }}

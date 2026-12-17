@@ -351,6 +351,7 @@ WC_PICK_ENABLED = env("WC_PICK_ENABLED", "1") != "0"
 WC_PICK_TIME = env("WC_PICK_TIME", "15:30")
 WC_PICK_TOP_N = _env_int("WC_PICK_TOP_N", 5) or 5
 WC_MAX_WEEKS = _env_int("WC_MAX_WEEKS", 2) or 2  # 接受最近N周内的W-C信号
+WC_FUND_POOL = _env_int("WC_FUND_POOL", 300) or 300  # 按净利预筛前N只拉K（控抓取量/防限流）
 WC_PICK_FORCE = env("WC_PICK_FORCE") == "1"       # workflow_dispatch 强制推一次
 
 
@@ -1818,6 +1819,7 @@ def run_wc_pick(state, now, force=False):
     try:
         picks, all_hits = wc_picker.select(
             top_n=WC_PICK_TOP_N, max_weeks=WC_MAX_WEEKS,
+            fund_pool=WC_FUND_POOL,
             today=now.strftime("%Y-%m-%d"), verbose=log)
     except Exception as e:
         log(f"W-C选股：抓取/计算异常 {type(e).__name__}: {e}")

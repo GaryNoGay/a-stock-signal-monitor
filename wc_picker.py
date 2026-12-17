@@ -264,11 +264,16 @@ def _scan_one(code, name, fund, max_weeks, cutoff_date):
             "wk_chg": round((c[latest] / c[latest-1] - 1) * 100, 1)}
 
 
-def select(top_n=5, max_weeks=2, workers=12, today=None, verbose=print):
-    """主入口：选股。返回按净利同比降序的前 top_n 只。"""
+def select(top_n=5, max_weeks=2, workers=12, today=None, verbose=print, fund_pool=300):
+    """主入口：选股。返回按净利同比降序的前 top_n 只。
+
+    fund_pool: 按净利同比排序后，只对前 fund_pool 只拉日K算W-C信号。
+    因为最终按净利取前 top_n，净利更低者即便有信号也进不了前 N，
+    预筛能大幅减少K线请求（线上从1093只降到300只，避免限流与超时）。
+    """
     today = today or datetime.now().strftime("%Y-%m-%d")
     t0 = time.time()
-    verbose(f"[WC] 选股开始 {today} max_weeks={max_weeks}")
+    verbose(f"[WC] 选股开始 {today} max_weeks={max_weeks} fund_pool={fund_pool}")
     uni = get_universe()
     verbose(f"[WC] 股票池过滤后 {len(uni)} 只")
     fund = latest_fundamentals(_report_dates(today))
@@ -278,6 +283,11 @@ def select(top_n=5, max_weeks=2, workers=12, today=None, verbose=print):
             if c in fund and fund[c]["sj"] > 20
             and (fund[c]["ys"] is None or fund[c]["ys"] > 0)]
     verbose(f"[WC] profit档候选 {len(cand)} 只")
+    # 按净利同比降序，只拉前 fund_pool 只（最终按净利取前N，低净利进不了前N）
+    cand.sort(key=lambda cn: fund[cn[0]]["sj"], reverse=True)
+    if fund_pool > 0 and len(cand) > fund_pool:
+        verbose(f"[WC] 预筛净利前 {fund_pool} 只拉K（其余进不了前{top_n}）")
+        cand = cand[:fund_pool]
     cutoff = (datetime.strptime(today, "%Y-%m-%d")
               - timedelta(weeks=max_weeks)).strftime("%Y-%m-%d")
     hits = []
