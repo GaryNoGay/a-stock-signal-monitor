@@ -189,6 +189,7 @@ DEFAULT_RULES = "\n".join([
     "sh603236,移远通信,,",
     "sz002472,双环传动,,",
     "sz000559,万向钱潮,,",
+    "sz158063,创业板算力ETF南方,,",
 ])
 # 监控清单文件（2026-12-16 新增）：手机上用 GitHub App 编辑仓库内 watchlist.txt
 # 加/删一行即可增删监控标的，保存后下一次定时轮次自动生效，无需改代码或 Secret。
@@ -451,7 +452,7 @@ def _signal_past_cutoff(now):
 # MENTION_MOBILES 逗号分隔手机号，顺序与 MENTION_TEXT 里的人对应；被@人必须在群内。
 MENTION_ENABLED = env("MENTION_ENABLED", "1") != "0"
 MENTION_STOCKS = tuple(x.strip() for x in env(
-    "MENTION_STOCKS", "德福科技,风华高科"
+    "MENTION_STOCKS", "德福科技,风华高科,创业板算力ETF南方,158063"
 ).replace("，", ",").split(",") if x.strip())
 MENTION_TEXT = env("MENTION_TEXT", "@邹国威")
 MENTION_MOBILES = tuple(x.strip() for x in env(
