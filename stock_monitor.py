@@ -521,6 +521,12 @@ REPORT_IMAGE_BRANCH = env("REPORT_IMAGE_BRANCH", "master").strip() or "master"
 REPORT_IMAGE_WAIT_URL = env("REPORT_IMAGE_WAIT_URL", "1") != "0"
 REPORT_IMAGE_WAIT_SECONDS = _env_int("REPORT_IMAGE_WAIT_SECONDS", 180)
 REPORT_IMAGE_WAIT_INTERVAL = _env_int("REPORT_IMAGE_WAIT_INTERVAL", 10)
+# 报告末尾追加「监控股短线评分」（2026-12-17）：五维打分（动量/均线/量价/MACD/位置）+过热扣分，
+# 给出排序与建议移除名单。评分段落走文字版和图片版两条通道；评分失败不影响报告主体。
+# REPORT_SCORE_ENABLED=0 关闭；TOP_N=展示前N（0=全部）；REPORT_SCORE_REMOVE=0 不列移除建议。
+REPORT_SCORE_ENABLED = env("REPORT_SCORE_ENABLED", "1") != "0"
+REPORT_SCORE_TOP_N = _env_int("REPORT_SCORE_TOP_N", 0)
+REPORT_SCORE_REMOVE = env("REPORT_SCORE_REMOVE", "1") != "0"
 SIGNAL_ONLY = {c.strip().lower() for c in env("SIGNAL_CODES").split(",")
                if c.strip()}
 
@@ -3148,7 +3154,8 @@ def _rate_color(v):
 
 
 def _build_report_payload(report_type, now, start, end, period_name, records,
-                          sides, grades, sigs, stocks, stats, ctx, title):
+                          sides, grades, sigs, stocks, stats, ctx, title,
+                          score_sections=None):
     """把报告统计翻译成 report_image 的 payload 结构。"""
     payload = {
         "title": title,
@@ -3294,6 +3301,9 @@ def _build_report_payload(report_type, now, start, end, period_name, records,
                     note_lines.append("大盘震荡，信号表现中性，维持现有参数观察。")
         if note_lines:
             secs.append({"kind": "note", "title": "研判与关联", "lines": note_lines})
+    # 监控股短线评分（榜单最后一段）
+    if score_sections:
+        secs.extend(score_sections)
     return payload
 
 
@@ -3375,13 +3385,43 @@ def run_report(report_type, now):
     type_label = {"daily": "每日", "weekly": "每周", "monthly": "每月"}.get(report_type, "买卖")
     title = f"【{type_label}买卖信号总结】{DINGTITLE}"
 
+    # 监控股短线评分（报告末尾段落）：无论有无信号都计算；失败不影响报告主体
+    score_lines, score_sections = [], []
+    if REPORT_SCORE_ENABLED:
+        try:
+            import shortterm_score as _ss
+            watch = load_rules(RULES_RAW)
+            pairs = [(r["code"], r["name"]) for r in watch]
+            sres = _ss.score_watchlist(pairs, verbose=log)
+            sremoved = _ss.remove_candidates(sres) if REPORT_SCORE_REMOVE else []
+            topn = REPORT_SCORE_TOP_N if REPORT_SCORE_TOP_N > 0 else len(sres)
+            score_lines = _ss.format_report_lines(sres, sremoved, topn)
+            score_sections = _ss.build_payload_sections(sres, sremoved, topn, cell=_cell)
+            log(f"短线评分完成：{len(sres)}只，建议移除{len(sremoved)}只")
+        except Exception as e:
+            log(f"短线评分失败（不影响报告主体）：{type(e).__name__}: {e}")
+            score_lines, score_sections = [], []
+
     if not records:
         text = (f"### {title}\n\n"
-                f"{period_name}（{start} ~ {end}）无买卖信号触发。\n\n"
-                f"> 数据源：分时信号历史｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+                f"{period_name}（{start} ~ {end}）无买卖信号触发。\n\n")
+        if score_lines:
+            text += "\n".join(score_lines) + "\n\n"
+        text += f"> 数据源：分时信号历史｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)"
         if KEYWORD and KEYWORD not in text:
             text += f"\n\n<!-- {KEYWORD} -->"
-        ok = send_dingtalk(title, text)
+        # 有评分时优先发图片（含评分表），失败降级文字
+        ok = False
+        if REPORT_IMAGE_ENABLED and score_sections:
+            payload = {
+                "title": title,
+                "subtitle": f"{period_name}（{start} ~ {end}）｜无买卖信号｜附监控股短线评分",
+                "sections": list(score_sections),
+                "footer": f"数据源：分时信号历史 + 腾讯日K｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)",
+            }
+            ok = _push_report_image(title, payload, report_type, now, text)
+        if not ok:
+            ok = send_dingtalk(title, text)
         log(f"{period_name}总结：无信号，推送{'成功' if ok else '失败'}")
         return 0 if ok else 1
 
@@ -3444,6 +3484,8 @@ def run_report(report_type, now):
                 log(f"大盘分析失败（不影响报告主体）：{e}")
         if stats:
             lines += [""] + _advice_table_lines(stats, period_name)
+        if score_lines:
+            lines += [""] + score_lines
         lines.append(f"> 数据源：分时信号历史（共 {len(records)} 条）"
                      f"｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
         text = "\n".join(lines)
@@ -3454,7 +3496,8 @@ def run_report(report_type, now):
         if REPORT_IMAGE_ENABLED:
             payload = _build_report_payload(report_type, now, start, end, period_name,
                                             records, sides, grades, sigs, stocks,
-                                            stats, ctx_for_image, title)
+                                            stats, ctx_for_image, title,
+                                            score_sections=score_sections)
             ok = _push_report_image(title, payload, report_type, now, text)
         if not ok:
             ok = send_dingtalk(title, text)

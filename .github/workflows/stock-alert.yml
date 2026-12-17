@@ -316,6 +316,10 @@ jobs:
           REPORT_IMAGE_WAIT_URL: ${{ secrets.REPORT_IMAGE_WAIT_URL }}
           REPORT_IMAGE_WAIT_SECONDS: ${{ secrets.REPORT_IMAGE_WAIT_SECONDS }}
           REPORT_IMAGE_WAIT_INTERVAL: ${{ secrets.REPORT_IMAGE_WAIT_INTERVAL }}
+          # 报告末尾监控股短线评分（默认开启；设 0 关闭，TOP_N 控制展示条数0=全部）
+          REPORT_SCORE_ENABLED: ${{ secrets.REPORT_SCORE_ENABLED }}
+          REPORT_SCORE_TOP_N: ${{ secrets.REPORT_SCORE_TOP_N }}
+          REPORT_SCORE_REMOVE: ${{ secrets.REPORT_SCORE_REMOVE }}
         run: python3 stock_monitor.py
 
       - name: 保存本轮触发状态
