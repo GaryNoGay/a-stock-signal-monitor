@@ -97,6 +97,14 @@ on:
         options:
           - 'false'
           - 'true'
+      wc_pick:
+        description: '强制推一次W-C周线选股（无视时段与去重，收盘后演示用 true）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -113,8 +121,9 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    # 14:30 选股那轮扫描全市场约 2-4 分钟，留足余量避免网络抖动/重试导致超时
-    timeout-minutes: 9
+    # 14:30 选股那轮扫描全市场约 2-4 分钟；W-C周线选股那轮抓1000+只日K约2分钟，
+    # 留足余量避免网络抖动/重试导致超时
+    timeout-minutes: 15
 
     steps:
       - name: 检出代码
@@ -276,6 +285,12 @@ jobs:
           STRONG_PICK_TIME: ${{ secrets.STRONG_PICK_TIME }}
           STRONG_PICK_N: ${{ secrets.STRONG_PICK_N }}
           STRONG_PICK_LATEST_MIN: ${{ secrets.STRONG_PICK_LATEST_MIN }}
+          # W-C 周线选股：每天收盘后一次，运行时抓全市场财报+日K（约1-2分钟）
+          WC_PICK_ENABLED: ${{ secrets.WC_PICK_ENABLED }}
+          WC_PICK_TIME: ${{ secrets.WC_PICK_TIME }}
+          WC_PICK_TOP_N: ${{ secrets.WC_PICK_TOP_N }}
+          WC_MAX_WEEKS: ${{ secrets.WC_MAX_WEEKS }}
+          WC_PICK_FORCE: ${{ github.event.inputs.wc_pick == 'true' && '1' || '' }}
           # 收盘总结报告（由 cron-job 传 report_run 触发；报告分支不依赖交易时段）
           REPORT_RUN: ${{ github.event.inputs.report_run || '' }}
           SIGNAL_LOG_DAYS: ${{ secrets.SIGNAL_LOG_DAYS }}

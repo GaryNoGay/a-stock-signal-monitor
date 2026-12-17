@@ -343,6 +343,16 @@ STRONG_PICK_N = _env_int("STRONG_PICK_N", 5) or 5
 STRONG_PICK_LATEST_MIN = _env_int("STRONG_PICK_LATEST_MIN", 30)  # 14:45 后最晚补推窗口（分钟）
 STRONG_PICK_FORCE = env("STRONG_PICK_FORCE") == "1"
 
+# W-C 周线选股（周线回踩再启 + 盈利成长过滤，回测超额500 +1.77%/t2.50）：
+# 每天收盘后跑一次（默认 15:30 之后的那一轮），运行时抓全市场财报+日K，
+# 命中 W-C 且 profit 档的票按净利同比取前 N；靠 state 按 (code,信号日) 去重，
+# 只推新信号，同一波不重复。信号稀疏，0 只时静默不推。
+WC_PICK_ENABLED = env("WC_PICK_ENABLED", "1") != "0"
+WC_PICK_TIME = env("WC_PICK_TIME", "15:30")
+WC_PICK_TOP_N = _env_int("WC_PICK_TOP_N", 5) or 5
+WC_MAX_WEEKS = _env_int("WC_MAX_WEEKS", 2) or 2  # 接受最近N周内的W-C信号
+WC_PICK_FORCE = env("WC_PICK_FORCE") == "1"       # workflow_dispatch 强制推一次
+
 
 def _interval_due(state, key, minutes, now, force=False):
     """按「距上次实际检查是否满 minutes 分钟」判断是否到期。
@@ -1773,6 +1783,80 @@ def run_strong_pick(state, now, force=False):
     else:
         log("强烈推荐：推送失败，本次不标记，下一轮将重试")
     return lines, src_label
+
+
+def run_wc_pick(state, now, force=False):
+    """W-C 周线选股：运行时抓全市场 → profit档 → W-C信号 → 按净利取前N，
+    独立推一条钉钉「W-C周线选股」。
+
+    每天收盘后跑（默认 WC_PICK_TIME 之后），靠 state['wc_picked']
+    （{code: 信号日}）去重：同一票同一信号日只推一次；信号稀疏、0只静默。
+    force=1（WC_PICK_FORCE）无视时段与去重，便于演示/测试。
+    """
+    if not WC_PICK_ENABLED and not force:
+        return [], ""
+    try:
+        hh, mm = (int(x) for x in WC_PICK_TIME.split(":"))
+        target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if not force:
+            delta = (now - target).total_seconds()
+            if delta < 0 or delta > 180 * 60:  # 收盘后3小时内有效，错过不补
+                return [], ""
+            # 当天已推过则不重复（每天最多一次）
+            if state.get("wc_pick_done") == now.strftime("%Y-%m-%d"):
+                return [], ""
+    except Exception:
+        if not force:
+            return [], ""
+
+    try:
+        import wc_picker
+    except Exception as e:
+        log(f"W-C选股：模块加载失败 {e}")
+        return [], ""
+
+    try:
+        picks, all_hits = wc_picker.select(
+            top_n=WC_PICK_TOP_N, max_weeks=WC_MAX_WEEKS,
+            today=now.strftime("%Y-%m-%d"), verbose=log)
+    except Exception as e:
+        log(f"W-C选股：抓取/计算异常 {type(e).__name__}: {e}")
+        return [], ""
+
+    # 去重：剔除 (code,信号日) 已推过的
+    seen = dict(state.get("wc_picked") or {})
+    fresh = [r for r in picks if seen.get(r["code"]) != r["sig_date"]]
+    if not fresh:
+        log(f"W-C选股：命中{len(picks)}只但均为已推信号，本次静默")
+        return [], ""
+
+    now_text = f"{now:%Y-%m-%d %H:%M:%S} (UTC+8)"
+    lines = []
+    for i, r in enumerate(fresh, 1):
+        ys = r["ys"]
+        ys_txt = f"{ys:+.1f}%" if ys is not None else "—"
+        lines.append(
+            f"{i}. {fmt_stock(r['name'], r['code'])} "
+            f"净利同比 **{r['sj']:+.1f}%** ｜ 营收 {ys_txt} "
+            f"｜ 信号周 {r['week']}({r['sig_date']}) 周涨 {r['wk_chg']:+.1f}%"
+        )
+    text = ("### W-C周线选股\n\n"
+            f"**{now:%Y-%m-%d} 周线回踩再启 + 盈利成长，精选 {len(fresh)} 只（按净利同比）**\n\n"
+            + "\n".join(lines)
+            + "\n\n> 周线信号，回测持有2周；财报按公告日取最新已披露。"
+              "非买入建议，请自行研判｜数据源：腾讯日K+东财财报｜" + now_text)
+    if KEYWORD and KEYWORD not in text:
+        text += f"\n\n<!-- {KEYWORD} -->"
+    ok = send_dingtalk("W-C周线选股", text)
+    if ok:
+        for r in fresh:
+            seen[r["code"]] = r["sig_date"]
+        state["wc_picked"] = seen
+        state["wc_pick_done"] = now.strftime("%Y-%m-%d")
+        log(f"W-C选股：{len(fresh)} 只推送成功")
+    else:
+        log("W-C选股：推送失败，本次不标记，下一轮将重试")
+    return lines, "腾讯日K+东财财报"
 
 
 def run_hot(state, now):
@@ -3447,6 +3531,17 @@ def main():
         save_state(st)
         return 0
 
+    # W-C 周线选股强制分支：workflow_dispatch 传 wc_pick=true，无视时段与去重推一次。
+    if WC_PICK_FORCE and not REPORT_RUN and not STRONG_PICK_FORCE:
+        log("强制触发 W-C 周线选股（无视时段与去重）")
+        st = load_state()
+        try:
+            run_wc_pick(st, now, force=True)
+        except Exception as e:
+            log(f"W-C选股异常：{type(e).__name__}: {e}")
+        save_state(st)
+        return 0
+
     rules = load_rules(RULES_RAW)
     log(f"监控清单来源：{RULES_SOURCE}（{len(rules)} 只）"
         + ("｜提示：未读到文件，已回退 Secret，请检查仓库内 " + WATCHLIST_FILE if not _WATCHLIST_RAW and WATCHLIST_ENABLED else ""))
@@ -3703,6 +3798,14 @@ def main():
         strong_lines, _ = run_strong_pick(state, now, force=strong_force)
     except Exception as e:
         log(f"强烈推荐异常（不影响其它信号）：{type(e).__name__}: {e}")
+
+    # W-C 周线选股：每天收盘后一次，独立推送+按信号日去重，内部自判时段。
+    # 抓取较重（约1分钟），仅到点那轮真正执行，其余轮次内部快速跳过。
+    wc_force = WC_PICK_FORCE or (FORCE_RUN and WC_PICK_ENABLED)
+    try:
+        run_wc_pick(state, now, force=wc_force)
+    except Exception as e:
+        log(f"W-C选股异常（不影响其它信号）：{type(e).__name__}: {e}")
 
     normal_lines = normal_sell_lines + normal_buy_lines
     if not hits and not sig_lines and not normal_lines:
