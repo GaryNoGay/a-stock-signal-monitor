@@ -173,7 +173,6 @@ KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
 DEFAULT_RULES = "\n".join([
     "sz002436,兴森科技,,",
-    "sh600110,诺德股份,,",
     "sz002463,沪电股份,,",
     "sh600183,生益科技,,",
     "sz301511,德福科技,,",
@@ -183,18 +182,13 @@ DEFAULT_RULES = "\n".join([
     "sh600206,有研新材,,",
     "sh600487,亨通光电,,",
     "sz000636,风华高科,,",
-    "sh588710,科创半导体设备ETF,,",
-    "sh600619,海立股份,,",
     "sz301536,星宸科技,,",
-    "sh600378,昊华科技,,",
-    "sz301297,富乐德,,",
-    "sz300260,新莱应材,,",
     "sz300570,太辰光,,",
     "sz000066,中国长城,,",
-    "sz301018,申菱环境,,",
     "sh603667,五洲新春,,",
     "sh603236,移远通信,,",
     "sz002472,双环传动,,",
+    "sz000559,万向钱潮,,",
 ])
 # 监控清单文件（2026-12-16 新增）：手机上用 GitHub App 编辑仓库内 watchlist.txt
 # 加/删一行即可增删监控标的，保存后下一次定时轮次自动生效，无需改代码或 Secret。
@@ -457,7 +451,7 @@ def _signal_past_cutoff(now):
 # MENTION_MOBILES 逗号分隔手机号，顺序与 MENTION_TEXT 里的人对应；被@人必须在群内。
 MENTION_ENABLED = env("MENTION_ENABLED", "1") != "0"
 MENTION_STOCKS = tuple(x.strip() for x in env(
-    "MENTION_STOCKS", "德福科技"
+    "MENTION_STOCKS", "德福科技,风华高科"
 ).replace("，", ",").split(",") if x.strip())
 MENTION_TEXT = env("MENTION_TEXT", "@邹国威")
 MENTION_MOBILES = tuple(x.strip() for x in env(
