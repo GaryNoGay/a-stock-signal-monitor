@@ -248,7 +248,10 @@ def format_report_lines(results, removed, top_n=8):
     """钉钉文字版：短线评分表 + 建议移除（markdown 引用块模拟表格）。"""
     if not results:
         return []
-    lines = ["#### 监控股短线评分（近两周·满分100）",
+    shown = min(top_n, len(results)) if top_n > 0 else len(results)
+    scope = (f"全部{len(results)}只排名" if shown >= len(results)
+             else f"前{shown}名（共{len(results)}只）")
+    lines = [f"#### 监控股短线评分·{scope}（近两周·满分100）",
              "> 维度：动量25/均线20/量价20/MACD15/位置20，过热扣分（防追高）"]
     lines.append("> 排名│标的│总分│两周│量比│评级")
     for idx, r in enumerate(results[:top_n], 1):
@@ -279,7 +282,10 @@ def build_payload_sections(results, removed, top_n=8, cell=None):
         rows.append([c(idx), c(r["name"]), c(r["total"], col, True),
                      c(f"{r['ret10']:+}%", "red" if r["ret10"] >= 0 else "green"),
                      c(f"{r['vr']:.2f}"), c(r["level"], col)])
-    secs = [{"kind": "table", "title": f"监控股短线评分·前{top_n}（满分100）",
+    shown = min(top_n, len(results)) if top_n > 0 else len(results)
+    scope = (f"全部{len(results)}只排名" if shown >= len(results)
+             else f"前{shown}名（共{len(results)}只）")
+    secs = [{"kind": "table", "title": f"监控股短线评分·{scope}（满分100）",
              "cols": 6, "rows": rows}]
     note = ["维度：动量25/均线20/量价20/MACD15/位置20，过热扣分防追高",
             "评级：强势≥75 · 中性45-74 · 弱势<45（红=强势/涨，绿=弱势/跌）"]
