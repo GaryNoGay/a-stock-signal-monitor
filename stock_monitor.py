@@ -341,7 +341,7 @@ STRONG_PICK_FORCE = env("STRONG_PICK_FORCE") == "1"
 # 命中 W-C 且 profit 档的票按净利同比取前 N；靠 state 按 (code,信号日) 去重，
 # 只推新信号，同一波不重复。信号稀疏，0 只时静默不推。
 WC_PICK_ENABLED = env("WC_PICK_ENABLED", "1") != "0"
-WC_PICK_TIME = env("WC_PICK_TIME", "15:30")
+WC_PICK_TIME = env("WC_PICK_TIME", "14:45")
 WC_PICK_TOP_N = _env_int("WC_PICK_TOP_N", 5) or 5
 WC_MAX_WEEKS = _env_int("WC_MAX_WEEKS", 2) or 2  # 接受最近N周内的W-C信号
 WC_FUND_POOL = _env_int("WC_FUND_POOL", 300) or 300  # 按净利预筛前N只拉K（控抓取量/防限流）
