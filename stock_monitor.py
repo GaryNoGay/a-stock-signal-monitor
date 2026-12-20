@@ -168,7 +168,7 @@ KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 # 星宸科技(301536)/昊华科技(600378)/富乐德(301297)于 2026-12-08 新增（云端 STOCK_RULES 已同步）；
 # 新莱应材(300260)于 2026-12-10 新增；太辰光(300570)/长白山(603099)于 2026-12-10 新增；
 # 中国长城(000066)于 2026-12-10 新增；申菱环境(301018)于 2026-12-11 新增；
-# 五洲新春(603667)/移远通信(603236)于 2026-12-14 新增；
+# 五洲新春(603667)于 2026-12-14 新增（移远通信603236于 2026-12-20 移除）；
 # 双环传动(002472)于 2026-12-15 新增。
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
 DEFAULT_RULES = "\n".join([
@@ -179,7 +179,6 @@ DEFAULT_RULES = "\n".join([
     "sz301536,星宸科技,,",
     "sz300570,太辰光,,",
     "sh603667,五洲新春,,",
-    "sh603236,移远通信,,",
     "sz002472,双环传动,,",
     "sz000559,万向钱潮,,",
     "sz158063,创业板算力ETF南方,,",
@@ -330,7 +329,8 @@ AUX_ALERT_MINUTES = _env_int("AUX_ALERT_MINUTES", 15)
 # 累积进 state["strong_pool"]，到点按涨幅挑前 N 只独立推一条，标题固定「强烈推荐」。
 # 候选池跨日作废、当天只推一次；池子不足时现场抓三类榜单头部补足（兼容上线首日）。
 # STRONG_PICK_FORCE=1 由 workflow_dispatch 强制跑一次（当天演示/测试用）。
-STRONG_PICK_ENABLED = env("STRONG_PICK_ENABLED", "1") != "0"
+# 2026-12-20 起默认关闭（用户要求移除每日强烈推荐）；设 1 可随时恢复。
+STRONG_PICK_ENABLED = env("STRONG_PICK_ENABLED", "0") != "0"
 STRONG_PICK_TIME = env("STRONG_PICK_TIME", "14:45")
 STRONG_PICK_N = _env_int("STRONG_PICK_N", 5) or 5
 STRONG_PICK_LATEST_MIN = _env_int("STRONG_PICK_LATEST_MIN", 30)  # 14:45 后最晚补推窗口（分钟）
@@ -1734,7 +1734,8 @@ def run_strong_pick(state, now, force=False):
     STRONG_PICK_FORCE）无视时段与去重，便于当天演示/测试。
     推送成功才标记完成；失败不标记，下一轮会重试。
     """
-    if not STRONG_PICK_ENABLED and not force:
+    # 总闸：关闭后连 FORCE_RUN / dispatch 强制触发也不推（2026-12-20 起默认关）
+    if not STRONG_PICK_ENABLED:
         return [], ""
     today = now.strftime("%Y-%m-%d")
     if not force:
@@ -3559,7 +3560,7 @@ def main():
 
     # 14:45 强烈推荐强制分支：由 workflow_dispatch 传 strong_pick=true 触发，
     # 无视交易时段与当天去重，只跑强推一条（便于收盘后演示/测试，不跑整轮常规监控）。
-    if STRONG_PICK_FORCE and not REPORT_RUN:
+    if STRONG_PICK_ENABLED and STRONG_PICK_FORCE and not REPORT_RUN:
         log("强制触发 14:45 强烈推荐（无视时段与去重）")
         st = load_state()
         try:
