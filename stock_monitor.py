@@ -172,19 +172,12 @@ KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 # 双环传动(002472)于 2026-12-15 新增。
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
 DEFAULT_RULES = "\n".join([
-    "sz002436,兴森科技,,",
     "sz002463,沪电股份,,",
     "sh600183,生益科技,,",
     "sz301511,德福科技,,",
-    "sz300346,南大光电,,",
-    "sh605376,博迁新材,,",
-    "sh600584,长电科技,,",
-    "sh600206,有研新材,,",
-    "sh600487,亨通光电,,",
     "sz000636,风华高科,,",
     "sz301536,星宸科技,,",
     "sz300570,太辰光,,",
-    "sz000066,中国长城,,",
     "sh603667,五洲新春,,",
     "sh603236,移远通信,,",
     "sz002472,双环传动,,",
@@ -3383,7 +3376,7 @@ def run_report(report_type, now):
     records.sort(key=lambda x: (x.get("date", ""), x.get("hhmm", "")))
 
     type_label = {"daily": "每日", "weekly": "每周", "monthly": "每月"}.get(report_type, "买卖")
-    title = f"【{type_label}买卖信号总结】{DINGTITLE}"
+    title = f"【{type_label}BS信号总结】{DINGTITLE}"
 
     # 监控股短线评分（报告末尾段落）：无论有无信号都计算；失败不影响报告主体
     score_lines, score_sections = [], []
@@ -3404,7 +3397,7 @@ def run_report(report_type, now):
 
     if not records:
         text = (f"### {title}\n\n"
-                f"{period_name}（{start} ~ {end}）无买卖信号触发。\n\n")
+                f"{period_name}（{start} ~ {end}）无BS信号触发。\n\n")
         if score_lines:
             text += "\n".join(score_lines) + "\n\n"
         text += f"> 数据源：分时信号历史｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)"
@@ -3415,7 +3408,7 @@ def run_report(report_type, now):
         if REPORT_IMAGE_ENABLED and score_sections:
             payload = {
                 "title": title,
-                "subtitle": f"{period_name}（{start} ~ {end}）｜无买卖信号｜附监控股短线评分",
+                "subtitle": f"{period_name}（{start} ~ {end}）｜无BS信号｜附监控股短线评分",
                 "sections": list(score_sections),
                 "footer": f"数据源：分时信号历史 + 腾讯日K｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)",
             }
