@@ -457,7 +457,7 @@ def _signal_past_cutoff(now):
 # MENTION_MOBILES 逗号分隔手机号，顺序与 MENTION_TEXT 里的人对应；被@人必须在群内。
 MENTION_ENABLED = env("MENTION_ENABLED", "1") != "0"
 MENTION_STOCKS = tuple(x.strip() for x in env(
-    "MENTION_STOCKS", "双环传动,厦门钨业"
+    "MENTION_STOCKS", "双环传动,厦门钨业,风华高科"
 ).replace("，", ",").split(",") if x.strip())
 MENTION_TEXT = env("MENTION_TEXT", "@邹国威")
 MENTION_MOBILES = tuple(x.strip() for x in env(
