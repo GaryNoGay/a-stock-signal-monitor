@@ -463,7 +463,7 @@ def _signal_past_cutoff(now):
 # MENTION_MOBILES 逗号分隔手机号，顺序与 MENTION_TEXT 里的人对应；被@人必须在群内。
 MENTION_ENABLED = env("MENTION_ENABLED", "1") != "0"
 MENTION_STOCKS = tuple(x.strip() for x in env(
-    "MENTION_STOCKS", "双环传动,风华高科,半导体设备ETF华夏,562590,机器人ETF景顺,159559"
+    "MENTION_STOCKS", "双环传动,风华高科,半导体设备ETF华夏,562590,机器人ETF景顺,159559,启明星辰"
 ).replace("，", ",").split(",") if x.strip())
 MENTION_TEXT = env("MENTION_TEXT", "@邹国威")
 MENTION_MOBILES = tuple(x.strip() for x in env(
@@ -494,7 +494,7 @@ REPORT_SUCCESS_FLAT_PCT = _env_float("REPORT_SUCCESS_FLAT_PCT", 0.05)
 # 观察「上午尾盘卖出偏弱 / 14:00-14:30 买入偏强」是否稳定，不作为调参依据。设 0 关闭。
 REPORT_TIME_SLOT = env("REPORT_TIME_SLOT", "1") != "0"
 # 按标的榜数量（2026-12-15）：日报/周报/月报「按标的」榜从前12扩大到20。
-# 4 只 @名单票单独成组展示且不受数量截断（信号少的重点票也保证出现）。
+# 5 只 @名单票单独成组展示且不受数量截断（信号少的重点票也保证出现）。
 # 设 0 回退旧行为（榜取前12、无单独分组）。
 REPORT_STOCK_TOPN = _env_int("REPORT_STOCK_TOPN", 20) or 12
 # 明细默认不展示（2026-12-10 起只出统计+成功率，周报额外给优化建议）；
