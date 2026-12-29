@@ -231,6 +231,11 @@ jobs:
           HOT_RANK_POOL: ${{ secrets.HOT_RANK_POOL }}
           HOT_RANK_TOP: ${{ secrets.HOT_RANK_TOP }}
           HOT_RANK_MIN_JUMP: ${{ secrets.HOT_RANK_MIN_JUMP }}
+          # 选填：东方财富人气榜飙升（默认开启，前100名内跃升≥5位取前三）
+          EM_HOT_ENABLED: ${{ secrets.EM_HOT_ENABLED }}
+          EM_HOT_RANK_POOL: ${{ secrets.EM_HOT_RANK_POOL }}
+          EM_HOT_RANK_TOP: ${{ secrets.EM_HOT_RANK_TOP }}
+          EM_HOT_RANK_MIN_JUMP: ${{ secrets.EM_HOT_RANK_MIN_JUMP }}
           # 选填：板块轮动（默认开启，行业板块前三+排名快速上升）
           SECTOR_ENABLED: ${{ secrets.SECTOR_ENABLED }}
           SECTOR_TYPE: ${{ secrets.SECTOR_TYPE }}

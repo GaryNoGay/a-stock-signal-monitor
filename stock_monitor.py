@@ -114,6 +114,13 @@
   前N 记为基线、不提醒（避免一上来刷屏）。热点切换时能实时看到新冒头的票。
   异常吞掉不影响价格/分时主线；HOT_ENABLED=0 可关闭。
 
+东方财富人气榜飙升（2026-12-29 新增）：
+  抓东财人气榜前 EM_HOT_RANK_POOL 名（默认100），与上一轮 state["em_hot_rank_prev"]
+  比较名次，上升 ≥ EM_HOT_RANK_MIN_JUMP（默认5）位且未当天提醒过的，取前
+  EM_HOT_RANK_TOP（默认3）只推「东财人气飙升」；首轮/跨日首轮只建基线。
+  名称与涨幅用腾讯行情批量补齐；与同花顺热榜共用 AUX_ALERT_MINUTES 降频，
+  但快照、去重键互相独立。EM_HOT_ENABLED=0 可单独关闭。
+
 市场情绪监控（2026-12-05 新增，默认开启）：
   指数急跌 + 市场宽度双确认，避免只看指数被权重股误导（如 2024-02-05 上证仅跌
   1.02%，但两市 1300 家跌停）。指数用腾讯行情（与个股行情同源、零新增请求），
@@ -296,6 +303,11 @@ HOT_TYPE = env("HOT_TYPE", "hour")   # hour=小时榜 / day=日榜
 HOT_RANK_POOL = _env_int("HOT_RANK_POOL", 50)
 HOT_RANK_TOP = _env_int("HOT_RANK_TOP", 3)
 HOT_RANK_MIN_JUMP = _env_int("HOT_RANK_MIN_JUMP", 5)
+# 东方财富人气榜飙升提醒（2026-12-29 新增）：与同花顺热榜独立快照/去重，共用 AUX_ALERT_MINUTES 降频
+EM_HOT_ENABLED = env("EM_HOT_ENABLED", "1") != "0"
+EM_HOT_RANK_POOL = _env_int("EM_HOT_RANK_POOL", 100)     # 东财人气榜一次抓前100
+EM_HOT_RANK_TOP = _env_int("EM_HOT_RANK_TOP", 3)
+EM_HOT_RANK_MIN_JUMP = _env_int("EM_HOT_RANK_MIN_JUMP", 5)
 
 # 板块轮动监控（复现通达信 .401 板块轮动的核心：板块涨幅排名 + 排名变化）
 # 数据源用东方财富板块行情（免费、无需密钥），industry=行业板块 / concept=概念板块
@@ -769,7 +781,8 @@ def load_state():
             "sector_top": [],   # 行业板块上次已提醒过的涨幅前三组合
             "concept_prev": {}, # 题材概念排名快照跨日作废
             "concept_top": [],  # 题材概念上次已提醒过的涨幅前三组合
-            "hot_rank_prev": {},   # 人气排名快照跨日作废，避免隔夜假跃升
+            "hot_rank_prev": {},   # 同花顺人气排名快照跨日作废，避免隔夜假跃升
+            "em_hot_rank_prev": {},  # 东方财富人气排名快照跨日作废
             "sentiment_fired": {},         # 市场情绪当天已推等级（跨日作废）
             "sentiment_index_hist": {},    # 指数上一轮点位（算 5 分钟急跌，跨日作废）
             "sentiment_breadth_cache": {}, # 全市场宽度 TTL 缓存（跨日作废）
@@ -782,7 +795,8 @@ def load_state():
     state.setdefault("date", today)
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
                 "close_prices", "last_check",
-                "sig_levels", "sector_prev", "concept_prev", "hot_rank_prev", "sentiment_fired",
+                "sig_levels", "sector_prev", "concept_prev", "hot_rank_prev", "em_hot_rank_prev",
+                "sentiment_fired",
                 "sentiment_index_hist", "sentiment_breadth_cache", "resist_near", "strong_pool"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
@@ -1952,6 +1966,135 @@ def run_hot(state, now):
     # 不直接写 state：新快照随消息一起返回，由 main 在推送成功时才提交，
     # 推送失败则丢弃，下一轮用旧快照重试，避免漏报。
     return lines, "同花顺热榜", cur_codes, rank_snapshot
+
+
+# ── 东方财富人气榜飙升（2026-12-29 新增）─────────────────────────────
+EM_HOT_URL = "https://emappdata.eastmoney.com/stockrank/getAllCurrentList"
+
+
+def fetch_em_hot_list():
+    """抓取东方财富人气榜，返回 [(code6, rank), ...] 按名次升序；失败抛异常。"""
+    payload = json.dumps({
+        "appId": "appId01",
+        "globalId": "786e4c21-70dc-435a-93bb-38ce0d5ba2aa",
+        "marketType": "",
+        "pageNo": 1,
+        "pageSize": 100,
+    }).encode("utf-8")
+    req = urllib.request.Request(EM_HOT_URL, data=payload, headers={
+        "User-Agent": UA,
+        "Content-Type": "application/json",
+        "Referer": "https://quote.eastmoney.com/",
+    })
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        data = json.loads(resp.read().decode("utf-8", "ignore"))
+    if data.get("status") != 0 or not isinstance(data.get("data"), list):
+        raise ValueError(f"东财人气榜返回 status={data.get('status')}")
+    out = []
+    for x in data["data"]:
+        if not isinstance(x, dict):
+            continue
+        sc = str(x.get("sc") or "").strip()
+        if len(sc) < 8 or sc[:2].lower() not in ("sh", "sz", "bj"):
+            continue
+        try:
+            rk = int(x.get("rk"))
+        except (TypeError, ValueError):
+            continue
+        if rk > 0:
+            out.append((sc[2:], rk))
+    out.sort(key=lambda t: t[1])
+    return out
+
+
+def _em_hot_meta(codes):
+    """用腾讯行情批量补 (名称, 涨跌幅)，不污染全局 SNAPSHOT_CHANGES。"""
+    meta = {}
+    for i in range(0, len(codes), 50):
+        batch = codes[i:i + 50]
+        prefixed = []
+        for c in batch:
+            if c[0] in "56":
+                prefixed.append("sh" + c)
+            elif c[0] in "48" or c.startswith("92"):
+                prefixed.append("bj" + c)
+            else:
+                prefixed.append("sz" + c)
+        try:
+            raw = _http_get("https://qt.gtimg.cn/q=" + ",".join(prefixed),
+                            timeout=10).decode("gbk", errors="ignore")
+        except Exception as e:
+            log(f"东财人气榜名称/涨幅补齐失败（不影响排名比较）：{type(e).__name__}: {e}")
+            continue
+        for chunk in raw.split(";"):
+            if "=" not in chunk:
+                continue
+            var, _, val = chunk.partition("=")
+            fields = val.strip().strip('"').split("~")
+            if len(fields) > 32:
+                c = var.strip().replace("v_", "", 1)[2:]
+                meta[c] = (fields[1].strip(), _num(fields[32]))
+    return meta
+
+
+def run_em_hot(state, now):
+    """东方财富人气榜排名跃升提醒，返回 (消息行列表, 新排名快照)。
+
+    与 run_hot 同花顺热榜完全独立：快照存 state["em_hot_rank_prev"]，
+    去重键 fired["emhotrank|{code}"]，首轮/跨日首轮只建基线；
+    排名比较不额外请求行情，仅在命中跃升时批量补名称/涨幅。
+    异常吞掉不影响主线；新快照由 main 在推送成功/无触发时提交。
+    """
+    if not EM_HOT_ENABLED:
+        return [], None
+    try:
+        rows = fetch_em_hot_list()
+    except Exception as e:
+        log(f"东方财富人气榜抓取失败（不影响其它信号）：{type(e).__name__}: {e}")
+        return [], None
+    if not rows:
+        return [], None
+    pool = min(len(rows), max(EM_HOT_RANK_POOL, 1))
+    cur_rank = {c: r for c, r in rows[:pool]}
+    rank_snapshot = {c: {"r": r} for c, r in cur_rank.items()}
+    rank_prev = state.get("em_hot_rank_prev") or {}
+    if not rank_prev:
+        log(f"东方财富人气榜：首轮建立基线（{len(rank_snapshot)} 只）")
+        return [], rank_snapshot
+    rises = []
+    for code, r in cur_rank.items():
+        pinfo = rank_prev.get(code)
+        if not isinstance(pinfo, dict):
+            continue
+        try:
+            prank = int(pinfo.get("r"))
+        except (TypeError, ValueError):
+            continue
+        jump = prank - r
+        if jump >= EM_HOT_RANK_MIN_JUMP:
+            rises.append((jump, code, r, prank))
+    if not rises:
+        return [], rank_snapshot
+    rises.sort(key=lambda x: x[0], reverse=True)
+    meta = _em_hot_meta([c for _, c, _, _ in rises[:EM_HOT_RANK_TOP]])
+    fired = state["fired"]
+    lines = []
+    for jump, code, r, prank in rises[:EM_HOT_RANK_TOP]:
+        key = f"emhotrank|{code}"
+        if key in fired:
+            log(f"东财人气飙升 {code} 今日 {fired[key]} 已提醒，跳过")
+            continue
+        fired[key] = f"{now:%H:%M:%S}"
+        name, pct = meta.get(code, ("", None))
+        label = fmt_stock(name, code) if name else str(code).upper()
+        lines.append(
+            f"- {fmt_type('东财人气飙升')} {label}第{prank}名 → 第{r}名"
+            f"（↑{jump}位），涨幅 **{_fmt_pct(pct)}**"
+        )
+        log(f"东财人气飙升：{name or code} 第{prank}→第{r}名 ↑{jump}位")
+        if name and pct is not None:
+            _pool_add(state, code, name, pct, "东财人气跃升", now)
+    return lines, rank_snapshot
 
 
 # SECTION: 板块轮动
@@ -3794,14 +3937,20 @@ def main():
     hot_source = ""
     hot_snapshot = None
     hot_rank_snapshot = None
+    em_hot_rank_snapshot = None
     if hot_due:
         try:
             hot_lines, hot_source, hot_snapshot, hot_rank_snapshot = run_hot(state, now)
             hits.extend(hot_lines)
         except Exception as e:
             log(f"热榜监控异常（不影响其它信号）：{type(e).__name__}: {e}")
+        try:
+            em_lines, em_hot_rank_snapshot = run_em_hot(state, now)
+            hits.extend(em_lines)
+        except Exception as e:
+            log(f"东财人气榜监控异常（不影响其它信号）：{type(e).__name__}: {e}")
     else:
-        log(f"本轮跳过热榜人气（每 {AUX_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
+        log(f"本轮跳过热榜人气（含东财人气榜，每 {AUX_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
 
     # 板块轮动：行业 + 题材概念各跑一套，独立快照/去重（默认每 5 分钟检查一次）
     sector_source = ""
@@ -3860,6 +4009,8 @@ def main():
             state["hot_prev"] = hot_snapshot   # 无提醒也推进基线，避免重复判新
         if hot_rank_snapshot is not None:
             state["hot_rank_prev"] = hot_rank_snapshot   # 人气排名基线同步推进
+        if em_hot_rank_snapshot is not None:
+            state["em_hot_rank_prev"] = em_hot_rank_snapshot  # 东财人气排名基线同步推进
         if sector_prev is not None:
             state["sector_prev"] = sector_prev   # 无提醒也推进排名基线
         if sector_top is not None:
@@ -3990,6 +4141,8 @@ def main():
             state["hot_prev"] = hot_snapshot   # 推送成功才推进热榜基线
         if hot_rank_snapshot is not None:
             state["hot_rank_prev"] = hot_rank_snapshot   # 人气排名基线同上
+        if em_hot_rank_snapshot is not None:
+            state["em_hot_rank_prev"] = em_hot_rank_snapshot  # 东财人气排名基线同上
         if sector_prev is not None:
             state["sector_prev"] = sector_prev   # 推送成功才推进板块排名基线
         if sector_top is not None:
