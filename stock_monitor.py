@@ -329,6 +329,8 @@ KPL_JUMP_TOP = _env_int("KPL_JUMP_TOP", 2)        # 每轮最多展示跃升题�
 KPL_ZT_JUMP = _env_int("KPL_ZT_JUMP", 15)         # 涨停家数环比变化>=15家
 KPL_LB_JUMP = _env_int("KPL_LB_JUMP", 2)          # 最高连板提升>=2板
 KPL_FIRST_BRIEF = env("KPL_FIRST_BRIEF", "1") != "0"  # 首轮播报一次强度前三+情绪概览
+KPL_LEADER_ENABLED = env("KPL_LEADER_ENABLED", "1") != "0"  # 题材附带领涨股推荐
+KPL_LEADER_SHOW_N = _env_int("KPL_LEADER_SHOW_N", 3)        # 默认3只，对齐已有领涨格式
 
 # 板块轮动监控（复现通达信 .401 板块轮动的核心：板块涨幅排名 + 排名变化）
 # 数据源用东方财富板块行情（免费、无需密钥），industry=行业板块 / concept=概念板块
@@ -2193,14 +2195,150 @@ def fetch_kpl_sentiment():
     return out
 
 
+# 开盘啦题材领涨股：直播事件候选 + 腾讯行情涨幅排序，不足时由东财同名概念补足。
+# 均按 10 分钟缓存，避免同一题材每轮重复请求。
+_KPL_LEADER_CACHE = {}
+_KPL_EM_BOARD_MAP = {"ts": 0, "map": {}}
+
+
+def _kpl_stock_meta(codes):
+    """腾讯行情批量补 (名称, 涨幅%, 现价)，返回 {纯6位代码: (名称, 涨幅, 现价)}。"""
+    meta = {}
+    for i in range(0, len(codes), 50):
+        batch = codes[i:i + 50]
+        prefixed = []
+        for c in batch:
+            if c[0] in "56":
+                prefixed.append("sh" + c)
+            elif c[0] in "48" or c.startswith("92"):
+                prefixed.append("bj" + c)
+            else:
+                prefixed.append("sz" + c)
+        try:
+            raw = _http_get("https://qt.gtimg.cn/q=" + ",".join(prefixed),
+                            timeout=10).decode("gbk", errors="ignore")
+        except Exception as e:
+            log(f"开盘啦领涨股行情补齐失败（不影响题材提醒）：{type(e).__name__}: {e}")
+            continue
+        for chunk in raw.split(";"):
+            if "=" not in chunk:
+                continue
+            var, _, val = chunk.partition("=")
+            fields = val.strip().strip('"').split("~")
+            if len(fields) > 32:
+                c = var.strip().replace("v_", "", 1)[2:]
+                meta[c] = (fields[1].strip(), _num(fields[32]), _num(fields[3]))
+    return meta
+
+
+def _kpl_em_board_map():
+    """东财概念板块名 -> BK 代码（TTL 10 分钟；限流时返回空表降级）。"""
+    ts = time.time()
+    if _KPL_EM_BOARD_MAP["map"] and ts - _KPL_EM_BOARD_MAP["ts"] < 600:
+        return _KPL_EM_BOARD_MAP["map"]
+    names = {}
+    for pn in (1, 2):
+        try:
+            url = ("https://push2.eastmoney.com/api/qt/clist/get"
+                   "?pn=%d&pz=100&po=1&np=1&fltt=2&invt=2&fid=f3"
+                   "&fs=m:90%%2Bt:3&fields=f12,f14" % pn)
+            raw = _http_get(url, timeout=10)
+            for x in ((json.loads(raw.decode("utf-8", "ignore")).get("data") or {}).get("diff") or []):
+                nm = str(x.get("f14") or "").strip()
+                bc = str(x.get("f12") or "").strip()
+                if nm and bc:
+                    names[nm] = bc
+        except Exception:
+            break
+    if names:
+        _KPL_EM_BOARD_MAP.update({"ts": ts, "map": names})
+    return names
+
+
+def fetch_kpl_theme_leaders(plate_code, plate_name, n=None):
+    """取某开盘啦题材的前 N（默认3）领涨个股，返回 [(名称, 涨幅%, 代码, 现价), ...]。
+
+    主源：开盘啦题材分时直播事件（c=ConceptionPoint&a=BKFenShiZhiBo，免登录），
+    去重并按腾讯行情实时涨幅排序；不足 N 只时用东财同名概念板块成分股补足。
+    过滤科创/北证/ST/退/B股，与已有板块领涨股口径一致。
+    """
+    n = n or KPL_LEADER_SHOW_N
+    ts = time.time()
+    cached = _KPL_LEADER_CACHE.get(str(plate_code))
+    if cached and ts - cached[0] < 600:
+        return cached[1]
+    cands = []
+    try:
+        j = _kpl_post({"c": "ConceptionPoint", "a": "BKFenShiZhiBo",
+                       "PlateID": str(plate_code), "apiv": "w35", "PhoneOSNew": "1"})
+        for ev in (j.get("list") or [])[:30]:
+            sc = str(ev.get("StockID") or "").strip()
+            nm = str(ev.get("StockName") or "").strip()
+            if not sc or _is_excluded_leader(sc, nm):
+                continue
+            if sc not in [c[0] for c in cands]:
+                cands.append((sc, nm))
+            if len(cands) >= 12:
+                break
+    except Exception as e:
+        log(f"开盘啦题材直播抓取失败 {plate_name}：{type(e).__name__}: {e}")
+    out = []
+    if cands:
+        meta = _kpl_stock_meta([c for c, _ in cands])
+        ranked = []
+        for sc, nm in cands:
+            m = meta.get(sc)
+            if not m or not m[0]:
+                continue
+            real_name, pct, price = m
+            if _is_excluded_leader(sc, real_name):
+                continue
+            ranked.append((real_name, pct, sc, price))
+        ranked.sort(key=lambda x: (x[1] if x[1] is not None else -999), reverse=True)
+        out = ranked[:n]
+    if len(out) < n and plate_name:
+        try:
+            bk = _kpl_em_board_map().get(str(plate_name).strip())
+            if bk:
+                have = {x[2] for x in out}
+                for nm, pct, sc, price, _score, _tag in fetch_sector_leaders(bk, SECTOR_LEADER_N):
+                    if sc in have or _is_excluded_leader(sc, nm):
+                        continue
+                    out.append((nm, pct, sc, price))
+                    have.add(sc)
+                    if len(out) >= n:
+                        break
+        except Exception:
+            pass
+    out = out[:n]
+    _KPL_LEADER_CACHE[str(plate_code)] = (ts, out)
+    if out:
+        log(f"开盘啦题材领涨股 {plate_name}：{', '.join(x[0] for x in out)}")
+    return out
+
+
+def _kpl_leaders_text(plate_code, plate_name):
+    """按已有板块提醒格式输出「领涨 ...」；抓取失败返回空串不影响主消息。"""
+    if not KPL_LEADER_ENABLED:
+        return ""
+    try:
+        leaders = fetch_kpl_theme_leaders(plate_code, plate_name)
+    except Exception as e:
+        log(f"开盘啦领涨股异常 {plate_name}：{type(e).__name__}: {e}")
+        return ""
+    return _join_sector_leaders(leaders) if leaders else ""
+
+
 def _kpl_top_text(rows):
-    """强度前三的简洁文案。"""
+    """强度前三的简洁文案（含领涨股，格式与板块轮动一致）。"""
     parts = []
     for i, (code, name, strength, amount, main_net) in enumerate(rows, 1):
         s_txt = f"强度{strength:.0f}" if strength is not None else ""
         m_txt = f"主力{_fmt_yi(main_net)}" if main_net is not None else ""
         detail = "｜".join(x for x in (s_txt, m_txt) if x)
-        parts.append(f"{i}.{fmt_sector(name)}" + (f"（{detail}）" if detail else ""))
+        lead = _kpl_leaders_text(code, name)
+        parts.append(f"{i}.{fmt_sector(name)}" + (f"（{detail}）" if detail else "")
+                     + (f"（领涨 {lead}）" if lead else ""))
     return "｜".join(parts)
 
 
@@ -2297,9 +2435,11 @@ def run_kpl(state, now):
         rank_txt = f"第{prank}名 → 第{info['r']}名" if prank else f"新进第{info['r']}名"
         strength_txt = (f"，强度 **{info['s']:.0f}**"
                         if info.get("s") is not None else "")
+        lead = _kpl_leaders_text(code, info["n"])
         lines.append(
             f"- {fmt_type('开盘啦题材跃升')} {fmt_sector(info['n'])} {rank_txt}"
             f"（{tag}）{strength_txt}｜主力 {_fmt_yi(info.get('m'))}"
+            + (f"（领涨 {lead}）" if lead else "")
         )
         log(f"开盘啦题材跃升：{info['n']} {rank_txt}（{tag}）")
 

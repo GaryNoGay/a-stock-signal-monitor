@@ -247,6 +247,8 @@ jobs:
           KPL_ZT_JUMP: ${{ secrets.KPL_ZT_JUMP }}
           KPL_LB_JUMP: ${{ secrets.KPL_LB_JUMP }}
           KPL_FIRST_BRIEF: ${{ secrets.KPL_FIRST_BRIEF }}
+          KPL_LEADER_ENABLED: ${{ secrets.KPL_LEADER_ENABLED }}
+          KPL_LEADER_SHOW_N: ${{ secrets.KPL_LEADER_SHOW_N }}
           # 选填：板块轮动（默认开启，行业板块前三+排名快速上升）
           SECTOR_ENABLED: ${{ secrets.SECTOR_ENABLED }}
           SECTOR_TYPE: ${{ secrets.SECTOR_TYPE }}
