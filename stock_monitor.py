@@ -508,10 +508,25 @@ MENTION_TEXT_INCLUDE_MOBILE = env("MENTION_TEXT_INCLUDE_MOBILE", "1") != "0"
 # 「名字 + 手机号」导致 @ 显示两遍（2026-12-10 实测）。设 0 恢复旧的名字+手机号样式。
 MENTION_TEXT_ONLY_MOBILE = env("MENTION_TEXT_ONLY_MOBILE", "1") != "0"
 # 收盘总结报告：由 workflow_dispatch 的 report_run 参数触发（daily/weekly/monthly/auto）。
-# 当天所有买卖信号写入 state["signal_log"] 跨日保留，供 15:00 日报 / 周五 15:30 周报 /
-# 月末 15:00 月报读取汇总。REPORT_FORCE=1 无视窗口强制生成（测试用）。
+# 当天所有买卖信号写入 state["signal_log"] 跨日保留，供 15:00 日报 /
+# 本周最后一个交易日 15:30 周报 / 本月最后一个交易日 15:10 月报读取汇总。
+# REPORT_FORCE=1 无视窗口强制生成（测试用）。
 REPORT_RUN = env("REPORT_RUN", "").strip().lower()
 REPORT_FORCE = env("REPORT_FORCE", "0") == "1"
+# A 股法定节假日休市日（仅列周一~周五，周末由 weekday 判断）。
+# 依据上交所《上证函〔2026〕4229号》/深交所《深证会〔2026〕492号》2027 年休市安排；
+# 每年交易所公布次年安排后更新此集合。超出表范围的年份按周一~周五兜底并打日志。
+A_SHARE_HOLIDAYS = {
+    "2027-01-01",                                                  # 元旦
+    "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10",
+    "2027-02-11", "2027-02-12",                                    # 春节
+    "2027-04-05",                                                  # 清明
+    "2027-05-03", "2027-05-04", "2027-05-05",                      # 劳动节
+    "2027-06-09",                                                  # 端午
+    "2027-09-15",                                                  # 中秋
+    "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06",
+    "2027-10-07",                                                  # 国庆
+}
 SIGNAL_LOG_DAYS = _env_int("SIGNAL_LOG_DAYS", 45)   # 历史保留天数，够覆盖月报+跨月
 # 成功率口径（2026-12-10）：收盘价高于信号价=买入成功，低于信号价=卖出成功；持平单独列。
 # 日报取当天收盘价写入 state["close_prices"]，周报/月报对缺失日期用腾讯不复权日K补取。
@@ -3186,6 +3201,51 @@ def _signal_grade(rec):
     return "黄金" if name in STRONG_BUY_SIGNAL_NAMES else "普通"
 
 
+def _is_trading_day(d):
+    """判断是否为 A 股交易日：周一~周五且不在法定节假日休市表。"""
+    if d.weekday() >= 5:
+        return False
+    if d.year > 2027:
+        log(f"警告：{d.year} 年 A 股休市表尚未更新，暂按周一~周五判断交易日")
+    return d.strftime("%Y-%m-%d") not in A_SHARE_HOLIDAYS
+
+
+def _next_trading_day(d, max_days=15):
+    """返回 d 之后的第一个交易日（最多向后找 max_days 天）；找不到返回 None。"""
+    cur = d + timedelta(days=1)
+    for _ in range(max_days):
+        if _is_trading_day(cur):
+            return cur
+        cur += timedelta(days=1)
+    return None
+
+
+def _is_last_trading_day_of_period(report_type, now):
+    """周报/月报只在「本周/本月最后一个交易日」当天输出。
+    口径：今天必须是交易日，且下一个交易日已跨周(weekly)或跨月(monthly)；
+    这样周五休市时周报自动提前到周四，月末最后一天休市时月报提前到最后交易日。
+    """
+    today = now.date()
+    if not _is_trading_day(today):
+        log(f"今天 {today} 非 A 股交易日，跳过{report_type} 报告")
+        return False
+    nxt = _next_trading_day(today)
+    if nxt is None:
+        log("无法确定下一个交易日，跳过报告以免漏发或重复")
+        return False
+    if report_type == "weekly":
+        same_week = (today.isocalendar()[0], today.isocalendar()[1]) == (
+            nxt.isocalendar()[0], nxt.isocalendar()[1])
+        if same_week:
+            log(f"下个交易日 {nxt} 仍在本周，周报顺延至本周最后交易日")
+            return False
+    elif report_type == "monthly":
+        if (nxt.year, nxt.month) == (today.year, today.month):
+            log(f"下个交易日 {nxt} 仍在本月，月报顺延至本月最后交易日")
+            return False
+    return True
+
+
 def _report_period_range(report_type, now):
     """返回 (起始日期YYYY-MM-DD, 结束日期, 中文周期名)。"""
     today = now.strftime("%Y-%m-%d")
@@ -4083,11 +4143,10 @@ def main():
     # 收盘总结报告分支：由 cron-job 传 report_run=daily/weekly/monthly 触发，
     # 只读 signal_log 生成总结，不跑常规盘中监控。
     if REPORT_RUN in ("daily", "weekly", "monthly"):
-        # 月报 job 在每月 28-31 号都触发，这里只在「当天是当月最后一天」才真正出报告
-        if REPORT_RUN == "monthly" and not REPORT_FORCE:
-            import calendar
-            if now.day != calendar.monthrange(now.year, now.month)[1]:
-                log(f"今天 {now:%Y-%m-%d} 非月末，跳过月报（仅月末最后一天推送）")
+        # 周报/月报 cron 在每个交易日收盘后触发，这里只在
+        # 「本周/本月最后一个交易日」当天真正出报告；REPORT_FORCE=1 绕过。
+        if REPORT_RUN in ("weekly", "monthly") and not REPORT_FORCE:
+            if not _is_last_trading_day_of_period(REPORT_RUN, now):
                 return 0
         return run_report(REPORT_RUN, now)
 
