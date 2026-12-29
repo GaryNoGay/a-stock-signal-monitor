@@ -121,6 +121,14 @@
   名称与涨幅用腾讯行情批量补齐；与同花顺热榜共用 AUX_ALERT_MINUTES 降频，
   但快照、去重键互相独立。EM_HOT_ENABLED=0 可单独关闭。
 
+开盘啦题材强度与市场情绪（2026-12-29 新增）：
+  走开盘啦公开移动端接口（无需账号密码/登录态），抓题材强度榜前 KPL_THEME_POOL
+  名与首页涨停/连板/情绪指标：首轮发一次概览；之后题材强度前三变化、排名跃升
+  ≥ KPL_RANK_JUMP、涨停家数或最高连板明显变化、情绪指标跨过热/冰点阈值时提醒。
+  与同花顺/东财人气榜独立快照与去重，每 KPL_ALERT_MINUTES 分钟检查一次；
+  KPL_ENABLED=0 可单独关闭。账号密码登录无法拿到个股版「最强风口/题材库」，
+  详见部署说明.md。
+
 市场情绪监控（2026-12-05 新增，默认开启）：
   指数急跌 + 市场宽度双确认，避免只看指数被权重股误导（如 2024-02-05 上证仅跌
   1.02%，但两市 1300 家跌停）。指数用腾讯行情（与个股行情同源、零新增请求），
@@ -308,6 +316,19 @@ EM_HOT_ENABLED = env("EM_HOT_ENABLED", "1") != "0"
 EM_HOT_RANK_POOL = _env_int("EM_HOT_RANK_POOL", 100)     # 东财人气榜一次抓前100
 EM_HOT_RANK_TOP = _env_int("EM_HOT_RANK_TOP", 3)
 EM_HOT_RANK_MIN_JUMP = _env_int("EM_HOT_RANK_MIN_JUMP", 5)
+
+# 开盘啦题材强度 + 市场情绪（2026-12-29 新增，公开接口无需登录）
+KPL_ENABLED = env("KPL_ENABLED", "1") != "0"
+KPL_FORCE = env("KPL_FORCE") == "1"          # 强制跑一次（测试用）
+KPL_ALERT_MINUTES = _env_int("KPL_ALERT_MINUTES", 15)
+KPL_THEME_POOL = _env_int("KPL_THEME_POOL", 30)   # 只比较强度榜前30，过滤尾部噪声
+KPL_THEME_TOP = _env_int("KPL_THEME_TOP", 3)      # 强度榜前三
+KPL_NEW_RANK = _env_int("KPL_NEW_RANK", 8)        # 新进强度榜前8算跃升
+KPL_RANK_JUMP = _env_int("KPL_RANK_JUMP", 8)      # 排名上升>=8位
+KPL_JUMP_TOP = _env_int("KPL_JUMP_TOP", 2)        # 每轮最多展示跃升题材数
+KPL_ZT_JUMP = _env_int("KPL_ZT_JUMP", 15)         # 涨停家数环比变化>=15家
+KPL_LB_JUMP = _env_int("KPL_LB_JUMP", 2)          # 最高连板提升>=2板
+KPL_FIRST_BRIEF = env("KPL_FIRST_BRIEF", "1") != "0"  # 首轮播报一次强度前三+情绪概览
 
 # 板块轮动监控（复现通达信 .401 板块轮动的核心：板块涨幅排名 + 排名变化）
 # 数据源用东方财富板块行情（免费、无需密钥），industry=行业板块 / concept=概念板块
@@ -783,6 +804,9 @@ def load_state():
             "concept_top": [],  # 题材概念上次已提醒过的涨幅前三组合
             "hot_rank_prev": {},   # 同花顺人气排名快照跨日作废，避免隔夜假跃升
             "em_hot_rank_prev": {},  # 东方财富人气排名快照跨日作废
+            "kpl_prev": {},            # 开盘啦题材强度快照跨日作废，避免隔夜假跃升
+            "kpl_top": [],             # 开盘啦强度前三上次组合
+            "kpl_sentiment_prev": {},  # 开盘啦涨停/连板/情绪上轮快照（跨日作废）
             "sentiment_fired": {},         # 市场情绪当天已推等级（跨日作废）
             "sentiment_index_hist": {},    # 指数上一轮点位（算 5 分钟急跌，跨日作废）
             "sentiment_breadth_cache": {}, # 全市场宽度 TTL 缓存（跨日作废）
@@ -796,12 +820,13 @@ def load_state():
     for key in ("sig_cursor", "fired", "pick_streak", "auto_watch", "dyn_levels",
                 "close_prices", "last_check",
                 "sig_levels", "sector_prev", "concept_prev", "hot_rank_prev", "em_hot_rank_prev",
+                "kpl_prev", "kpl_sentiment_prev",
                 "sentiment_fired",
                 "sentiment_index_hist", "sentiment_breadth_cache", "resist_near", "strong_pool"):
         if not isinstance(state.get(key), dict):
             state[key] = {}
     state.setdefault("strong_pick_done", "")
-    for key in ("hot_prev", "sector_top", "concept_top", "signal_log"):
+    for key in ("hot_prev", "sector_top", "concept_top", "kpl_top", "signal_log"):
         if not isinstance(state.get(key), list):
             state[key] = []
     # 历史只保留最近 N 天，避免 state 无限膨胀（保留足够覆盖月报）
@@ -2095,6 +2120,225 @@ def run_em_hot(state, now):
         if name and pct is not None:
             _pool_add(state, code, name, pct, "东财人气跃升", now)
     return lines, rank_snapshot
+
+
+# 开盘啦公开移动端接口（必须 Dalvik UA；无需账号密码/登录态）
+KPL_API = "https://apphq.longhuvip.com/w1/api/index.php"
+KPL_UA = ("Dalvik/2.1.0 (Linux; U; Android 12; "
+          "ALN-AL00 Build/W528JS)")
+
+
+def _kpl_post(params, timeout=12):
+    """向开盘啦公开接口发一次表单 POST，返回解析后的 JSON。"""
+    data = urllib.parse.urlencode(params).encode("utf-8")
+    req = urllib.request.Request(KPL_API, data=data, headers={
+        "User-Agent": KPL_UA,
+        "Content-Type": "application/x-www-form-urlencoded",
+    })
+    for i in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", "ignore"))
+        except Exception:
+            if i:
+                raise
+            time.sleep(0.5)
+
+
+def _fmt_yi(v):
+    """金额（亿元）格式化，带正负号。"""
+    if v is None:
+        return "-"
+    try:
+        return f"{float(v):+.1f}亿"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def fetch_kpl_theme_ranks():
+    """开盘啦题材强度榜，返回 [(代码, 名称, 强度分, 成交额亿, 主力净额亿), ...]。
+
+    来自公开接口 c=ZhiShuRanking&a=RealRankingInfo（无需登录），按强度分降序；
+    字段 [0]代码 [1]名称 [2]强度分 [5]成交额(元) [6]主力净额(元)。
+    """
+    j = _kpl_post({"c": "ZhiShuRanking", "a": "RealRankingInfo",
+                   "ZSType": "7", "Order": "1", "Type": "1",
+                   "Index": "0", "st": "20", "apiv": "w35", "PhoneOSNew": "1"})
+    out = []
+    for r in (j.get("list") or []):
+        if not isinstance(r, list) or len(r) < 7:
+            continue
+        code, name = str(r[0]).strip(), str(r[1]).strip()
+        if not code or not name or "longhuvip" in name:
+            continue
+        strength = _num(r[2])
+        amount = _num(r[5])
+        main_net = _num(r[6])
+        out.append((code, name, strength,
+                    amount / 1e8 if amount is not None else None,
+                    main_net / 1e8 if main_net is not None else None))
+    return out
+
+
+def fetch_kpl_sentiment():
+    """开盘啦市场情绪快照：{"zt": 涨停家数, "lb": 最高连板, "hot": 情绪指标}。"""
+    j = _kpl_post({"c": "HomeDingPan", "a": "ChangeStatistics",
+                   "apiv": "w35", "PhoneOSNew": "1"})
+    info = j.get("info") or []
+    d = info[0] if isinstance(info, list) and info and isinstance(info[0], dict) else {}
+    out = {}
+    for key, src in (("zt", "ztjs"), ("lb", "lbgd"), ("hot", "strong")):
+        v = _num(d.get(src))
+        out[key] = int(v) if v is not None else None
+    return out
+
+
+def _kpl_top_text(rows):
+    """强度前三的简洁文案。"""
+    parts = []
+    for i, (code, name, strength, amount, main_net) in enumerate(rows, 1):
+        s_txt = f"强度{strength:.0f}" if strength is not None else ""
+        m_txt = f"主力{_fmt_yi(main_net)}" if main_net is not None else ""
+        detail = "｜".join(x for x in (s_txt, m_txt) if x)
+        parts.append(f"{i}.{fmt_sector(name)}" + (f"（{detail}）" if detail else ""))
+    return "｜".join(parts)
+
+
+def run_kpl(state, now):
+    """开盘啦题材强度 + 市场情绪提醒，返回 (消息行, 数据源标签, 题材快照, 情绪快照)。
+
+    首轮（或跨日首轮）播报一次「强度前三 + 情绪概览」建立基线；之后只在
+    前三组合变化、强度排名跃升、涨停/连板/情绪指标明显变化时提醒，
+    每类当天各自去重。快照由 main 在推送成功/本轮无触发时提交，失败丢弃重试。
+    """
+    if not KPL_ENABLED:
+        return [], "", None, None
+    try:
+        rows = fetch_kpl_theme_ranks()
+    except Exception as e:
+        log(f"开盘啦题材榜抓取失败（不影响其它信号）：{type(e).__name__}: {e}")
+        return [], "", None, None
+    if not rows:
+        return [], "", None, None
+    pool = min(len(rows), max(KPL_THEME_POOL, KPL_THEME_TOP, 1))
+    rows = rows[:pool]
+    cur = {}
+    for i, (code, name, strength, amount, main_net) in enumerate(rows, 1):
+        cur[code] = {"r": i, "n": name, "s": strength, "m": main_net}
+    top = rows[:max(KPL_THEME_TOP, 1)]
+    top_codes = [r[0] for r in top]
+    prev = state.get("kpl_prev") or {}
+    fired = state["fired"]
+    lines = []
+
+    senti = None
+    try:
+        senti = fetch_kpl_sentiment()
+    except Exception as e:
+        log(f"开盘啦情绪抓取失败（不影响题材提醒）：{type(e).__name__}: {e}")
+
+    def senti_text(s):
+        if not s:
+            return "-"
+        zt = f"涨停{s['zt']}家" if s.get("zt") is not None else "涨停-"
+        lb = f"最高{s['lb']}板" if s.get("lb") is not None else "最高连板-"
+        hot = s.get("hot")
+        if hot is None:
+            hot_txt = "情绪-"
+        elif hot >= 75:
+            hot_txt = f"情绪{hot}（过热）"
+        elif hot <= 25:
+            hot_txt = f"情绪{hot}（冰点）"
+        else:
+            hot_txt = f"情绪{hot}"
+        return f"{zt}｜{lb}｜{hot_txt}"
+
+    if not prev:   # 首轮/跨日首轮：建基线，播报一次概览
+        key = f"kplbrief|{now:%Y-%m-%d}"
+        if KPL_FIRST_BRIEF and key not in fired:
+            fired[key] = f"{now:%H:%M:%S}"
+            lines.append(f"- {fmt_type('开盘啦风口')} 题材强度前三：{_kpl_top_text(top)}")
+            if senti:
+                lines.append(f"- {fmt_type('开盘啦情绪')} {senti_text(senti)}")
+            log("开盘啦：首轮建立题材强度基线并播报概览")
+        else:
+            log(f"开盘啦：首轮建立题材强度基线（{len(cur)} 个题材）")
+        return lines, "开盘啦", cur, (senti if senti else None)
+
+    # 1) 强度前三组合变化（每天最多提醒一次，避免来回切换刷屏）
+    top_key = f"kpltop|{now:%Y-%m-%d}"
+    if top_codes and "|".join(top_codes) != "|".join(state.get("kpl_top") or []):
+        if top_key not in fired:
+            fired[top_key] = f"{now:%H:%M:%S}"
+            lines.append(f"- {fmt_type('开盘啦风口')} 题材强度前三：{_kpl_top_text(top)}")
+            log(f"开盘啦题材前三变化：{' / '.join(r[1] for r in top)}")
+
+    # 2) 强度排名跃升 / 新进榜单
+    jumps = []
+    for code, info in cur.items():
+        pinfo = prev.get(code)
+        if not pinfo:
+            if info["r"] <= KPL_NEW_RANK:
+                jumps.append((pool + 1 - info["r"], code, info, None, "新进榜单"))
+            continue
+        try:
+            prank = int(pinfo.get("r"))
+        except (TypeError, ValueError):
+            continue
+        rise = prank - info["r"]
+        if rise >= KPL_RANK_JUMP:
+            jumps.append((rise, code, info, prank, f"上升{rise}位"))
+    jumps.sort(key=lambda x: x[0], reverse=True)
+    for rise, code, info, prank, tag in jumps[:max(KPL_JUMP_TOP, 1)]:
+        key = f"kpltheme|{code}"
+        if key in fired:
+            continue
+        fired[key] = f"{now:%H:%M:%S}"
+        rank_txt = f"第{prank}名 → 第{info['r']}名" if prank else f"新进第{info['r']}名"
+        strength_txt = (f"，强度 **{info['s']:.0f}**"
+                        if info.get("s") is not None else "")
+        lines.append(
+            f"- {fmt_type('开盘啦题材跃升')} {fmt_sector(info['n'])} {rank_txt}"
+            f"（{tag}）{strength_txt}｜主力 {_fmt_yi(info.get('m'))}"
+        )
+        log(f"开盘啦题材跃升：{info['n']} {rank_txt}（{tag}）")
+
+    # 3) 市场情绪明显变化 / 情绪指标跨过热(75)、冰点(25)阈值
+    ps = state.get("kpl_sentiment_prev") or {}
+    if senti and ps:
+        events = []
+        zt, pzt = senti.get("zt"), ps.get("zt")
+        if zt is not None and pzt is not None and abs(zt - pzt) >= KPL_ZT_JUMP:
+            events.append(("zt", f"涨停 {pzt}→{zt}家（{zt - pzt:+d}家）"))
+        lb, plb = senti.get("lb"), ps.get("lb")
+        if lb is not None and plb is not None and lb - plb >= KPL_LB_JUMP:
+            events.append(("lb", f"最高连板 {plb}→{lb}板（+{lb - plb}板）"))
+        hot, phot = senti.get("hot"), ps.get("hot")
+        if hot is not None and phot is not None:
+            if phot < 75 <= hot:
+                events.append(("hot", f"情绪指标 {phot}→{hot}（进入过热区）"))
+            elif phot > 25 >= hot:
+                events.append(("cold", f"情绪指标 {phot}→{hot}（进入冰点区）"))
+        for kind, desc in events:
+            key = f"kplsenti|{now:%Y-%m-%d}|{kind}"
+            if key in fired:
+                continue
+            fired[key] = f"{now:%H:%M:%S}"
+            lines.append(f"- {fmt_type('开盘啦情绪')} {desc}｜{senti_text(senti)}")
+            log(f"开盘啦情绪：{desc}")
+
+    return lines, "开盘啦", cur, (senti if senti else None)
+
+
+def _commit_kpl(state, theme_snapshot, senti_snapshot):
+    """推送成功/本轮无触发时提交开盘啦快照，避免失败丢弃导致反复误判。"""
+    if theme_snapshot is not None:
+        state["kpl_prev"] = theme_snapshot
+        state["kpl_top"] = [c for c, _ in sorted(
+            theme_snapshot.items(), key=lambda kv: kv[1].get("r", 999)
+        )[:max(KPL_THEME_TOP, 1)]]
+    if senti_snapshot is not None:
+        state["kpl_sentiment_prev"] = senti_snapshot
 
 
 # SECTION: 板块轮动
@@ -3926,12 +4170,16 @@ def main():
                                FORCE_RUN or SECTOR_FORCE)
     sentiment_due = _interval_due(state, "sentiment", SENTIMENT_ALERT_MINUTES, now,
                                   FORCE_RUN or MARKET_SENTIMENT_FORCE)
+    kpl_due = _interval_due(state, "kpl", KPL_ALERT_MINUTES, now,
+                            FORCE_RUN or KPL_FORCE)
     if hot_due:
         state["last_check"]["hot"] = now.timestamp()
     if sector_due:
         state["last_check"]["sector"] = now.timestamp()
     if sentiment_due:
         state["last_check"]["sentiment"] = now.timestamp()
+    if kpl_due:
+        state["last_check"]["kpl"] = now.timestamp()
 
     # 同花顺热榜新面孔 + 人气排名跃升（降频检查；当天每只票只提醒一次）
     hot_source = ""
@@ -3972,6 +4220,19 @@ def main():
             log(f"概念板块轮动异常（不影响其它信号）：{type(e).__name__}: {e}")
     else:
         log(f"本轮跳过板块轮动（每 {SECTOR_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
+
+    # 开盘啦题材强度 + 市场情绪（独立快照/去重，每 KPL_ALERT_MINUTES 分钟检查一次）
+    kpl_source = ""
+    kpl_theme_snapshot = None
+    kpl_senti_snapshot = None
+    if kpl_due:
+        try:
+            kpl_lines, kpl_source, kpl_theme_snapshot, kpl_senti_snapshot = run_kpl(state, now)
+            hits.extend(kpl_lines)
+        except Exception as e:
+            log(f"开盘啦监控异常（不影响其它信号）：{type(e).__name__}: {e}")
+    else:
+        log(f"本轮跳过开盘啦（每 {KPL_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
 
     # 市场情绪：指数急跌 + 市场宽度双确认，黄/红两级当天各推一次
     sentiment_source = ""
@@ -4019,6 +4280,7 @@ def main():
             state["concept_prev"] = concept_prev
         if concept_top is not None:
             state["concept_top"] = concept_top
+        _commit_kpl(state, kpl_theme_snapshot, kpl_senti_snapshot)
         save_state(state)
         return 0
 
@@ -4095,7 +4357,7 @@ def main():
         if sig_source and (not SIGNAL_SOLO_PUSH or normal_lines):
             src_parts.append(sig_source)
         for extra in (move_source, level_source, picker_source, auction_source,
-                      hot_source, sector_source, concept_source, sentiment_source):
+                      hot_source, sector_source, concept_source, kpl_source, sentiment_source):
             if extra:
                 src_parts.append(extra)
         src_parts = [p for p in src_parts if p]
@@ -4151,6 +4413,7 @@ def main():
             state["concept_prev"] = concept_prev  # 概念快照同上，成功才推进
         if concept_top is not None:
             state["concept_top"] = concept_top
+        _commit_kpl(state, kpl_theme_snapshot, kpl_senti_snapshot)
     else:
         state["sentiment_fired"] = sentiment_fired_before
         log("其它提醒推送失败，已回滚对应触发状态，下一轮将重试")

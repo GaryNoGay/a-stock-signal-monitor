@@ -236,6 +236,17 @@ jobs:
           EM_HOT_RANK_POOL: ${{ secrets.EM_HOT_RANK_POOL }}
           EM_HOT_RANK_TOP: ${{ secrets.EM_HOT_RANK_TOP }}
           EM_HOT_RANK_MIN_JUMP: ${{ secrets.EM_HOT_RANK_MIN_JUMP }}
+          # 选填：开盘啦题材强度与市场情绪（默认开启，公开接口无需登录）
+          KPL_ENABLED: ${{ secrets.KPL_ENABLED }}
+          KPL_ALERT_MINUTES: ${{ secrets.KPL_ALERT_MINUTES }}
+          KPL_THEME_POOL: ${{ secrets.KPL_THEME_POOL }}
+          KPL_THEME_TOP: ${{ secrets.KPL_THEME_TOP }}
+          KPL_NEW_RANK: ${{ secrets.KPL_NEW_RANK }}
+          KPL_RANK_JUMP: ${{ secrets.KPL_RANK_JUMP }}
+          KPL_JUMP_TOP: ${{ secrets.KPL_JUMP_TOP }}
+          KPL_ZT_JUMP: ${{ secrets.KPL_ZT_JUMP }}
+          KPL_LB_JUMP: ${{ secrets.KPL_LB_JUMP }}
+          KPL_FIRST_BRIEF: ${{ secrets.KPL_FIRST_BRIEF }}
           # 选填：板块轮动（默认开启，行业板块前三+排名快速上升）
           SECTOR_ENABLED: ${{ secrets.SECTOR_ENABLED }}
           SECTOR_TYPE: ${{ secrets.SECTOR_TYPE }}
