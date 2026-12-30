@@ -114,7 +114,7 @@ on:
           - 'false'
           - 'true'
       post_close:
-        description: '盘后事件分支（只查监控股龙虎榜与公告/业绩预告/解禁，由 cron 17:30 触发）'
+        description: '盘后事件分支（只查监控股龙虎榜与公告/业绩预告/解禁，由 cron 17:45 触发）'
         required: false
         default: 'false'
         type: choice
