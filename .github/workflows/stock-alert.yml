@@ -113,6 +113,22 @@ on:
         options:
           - 'false'
           - 'true'
+      post_close:
+        description: '盘后事件分支（只查监控股龙虎榜与公告/业绩预告/解禁，由 cron 17:30 触发）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      event_force:
+        description: '强制检查一次事件类提醒（龙虎榜/公告/业绩预告/解禁，忽略降频）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -319,6 +335,20 @@ jobs:
           WC_MAX_WEEKS: ${{ secrets.WC_MAX_WEEKS }}
           WC_FUND_POOL: ${{ secrets.WC_FUND_POOL }}
           WC_PICK_FORCE: ${{ github.event.inputs.wc_pick == 'true' && '1' || '' }}
+          # 盘后/事件类提醒（监控股龙虎榜 + 公告/业绩预告/解禁 + 涨停炸板摘要）
+          # 全部未配 Secret 时走代码默认值（LHB/ANN/ZT_SUMMARY 默认开）
+          POST_CLOSE: ${{ github.event.inputs.post_close == 'true' && '1' || '' }}
+          EVENT_FORCE: ${{ github.event.inputs.event_force == 'true' && '1' || '' }}
+          LHB_ENABLED: ${{ secrets.LHB_ENABLED }}
+          ANN_ENABLED: ${{ secrets.ANN_ENABLED }}
+          ZT_SUMMARY_ENABLED: ${{ secrets.ZT_SUMMARY_ENABLED }}
+          ZT_SUMMARY_TIMES: ${{ secrets.ZT_SUMMARY_TIMES }}
+          ZT_SUMMARY_WINDOW: ${{ secrets.ZT_SUMMARY_WINDOW }}
+          ZT_SUMMARY_THEMES: ${{ secrets.ZT_SUMMARY_THEMES }}
+          EVENT_ALERT_MINUTES: ${{ secrets.EVENT_ALERT_MINUTES }}
+          ANN_LOOKBACK_DAYS: ${{ secrets.ANN_LOOKBACK_DAYS }}
+          LIFT_AHEAD_DAYS: ${{ secrets.LIFT_AHEAD_DAYS }}
+          ANN_MAX_LINES: ${{ secrets.ANN_MAX_LINES }}
           # 收盘总结报告（由 cron-job 传 report_run 触发；报告分支不依赖交易时段）
           REPORT_RUN: ${{ github.event.inputs.report_run || '' }}
           SIGNAL_LOG_DAYS: ${{ secrets.SIGNAL_LOG_DAYS }}

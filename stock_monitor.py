@@ -333,6 +333,23 @@ KPL_FIRST_BRIEF = env("KPL_FIRST_BRIEF", "1") != "0"  # 首轮播报一次强度
 KPL_LEADER_ENABLED = env("KPL_LEADER_ENABLED", "1") != "0"  # 题材附带领涨股推荐
 KPL_LEADER_SHOW_N = _env_int("KPL_LEADER_SHOW_N", 3)        # 默认3只，对齐已有领涨格式
 
+# 盘后/事件类提醒（2026-12-30 上线，全部基于东财公开接口）
+#   1) 监控股上龙虎榜（含净买额与上榜理由）
+#   2) 监控股公告 / 业绩预告 / 限售解禁
+#   3) 涨停/炸板摘要，每天两次（默认 11:30、14:45）
+LHB_ENABLED = env("LHB_ENABLED", "1") != "0"
+ANN_ENABLED = env("ANN_ENABLED", "1") != "0"
+ZT_SUMMARY_ENABLED = env("ZT_SUMMARY_ENABLED", "1") != "0"
+ZT_SUMMARY_TIMES = env("ZT_SUMMARY_TIMES", "11:30,14:45")
+ZT_SUMMARY_WINDOW = _env_int("ZT_SUMMARY_WINDOW", 15)   # 到点后多少分钟内命中首轮
+ZT_SUMMARY_THEMES = _env_int("ZT_SUMMARY_THEMES", 3)    # 摘要里统计的热门涨停题材数
+EVENT_ALERT_MINUTES = _env_int("EVENT_ALERT_MINUTES", 15)
+ANN_LOOKBACK_DAYS = _env_int("ANN_LOOKBACK_DAYS", 2)    # 公告/业绩预告回看天数
+LIFT_AHEAD_DAYS = _env_int("LIFT_AHEAD_DAYS", 7)        # 解禁提前提醒天数
+ANN_MAX_LINES = _env_int("ANN_MAX_LINES", 5)            # 每轮公告最多展示条数
+POST_CLOSE = env("POST_CLOSE") == "1"                   # 盘后单跑分支（cron 17:30）
+EVENT_FORCE = env("EVENT_FORCE") == "1"                 # 手动强制检查事件类提醒
+
 # 板块轮动监控（复现通达信 .401 板块轮动的核心：板块涨幅排名 + 排名变化）
 # 数据源用东方财富板块行情（免费、无需密钥），industry=行业板块 / concept=概念板块
 SECTOR_ENABLED = env("SECTOR_ENABLED", "1") != "0"
@@ -3061,6 +3078,357 @@ def run_market_sentiment(state, now):
         return [], ""
 
 
+# ── 盘后/事件类提醒（监控股龙虎榜 + 公告/业绩预告/解禁 + 涨停摘要）──
+def _codes6(rules):
+    """把监控清单里的代码统一成纯 6 位（去 sh/sz 前缀、去重复）。"""
+    out = []
+    for r in rules:
+        c = str(r.get("code") or "").strip().lower()
+        c = c[-6:] if len(c) > 6 and c[:2] in ("sh", "sz", "bj") else c
+        if len(c) == 6 and c.isdigit() and c not in out:
+            out.append(c)
+    return out
+
+
+def _em_dc_get(report, columns="ALL", filt=None, sort=None, order="-1", size=50):
+    """东方财富数据中心通用查询，返回 data 列表；失败抛异常由上层吞掉降级。"""
+    params = {"reportName": report, "columns": columns, "pageSize": str(size),
+              "source": "WEB", "client": "WEB"}
+    if filt:
+        params["filter"] = filt
+    if sort:
+        params["sortColumns"] = sort
+        params["sortTypes"] = order
+    url = ("https://datacenter-web.eastmoney.com/api/data/v1/get?"
+           + urllib.parse.urlencode(params))
+    for i in range(2):
+        try:
+            j = json.loads(_http_get(url, timeout=12,
+                                     extra_headers={"Referer": "https://data.eastmoney.com/"}
+                                     ).decode("utf-8", "ignore"))
+            if not j.get("success"):
+                msg = str(j.get("message") or "")
+                if "返回数据为空" in msg or "无数据" in msg:
+                    return []   # 没有符合条件的记录属正常，不当异常刷日志
+                raise ValueError(msg or "接口返回失败")
+            return (j.get("result") or {}).get("data") or []
+        except Exception:
+            if i:
+                raise
+            time.sleep(0.5)
+    return []
+
+
+def _em_code_filter(codes6, col="SECURITY_CODE"):
+    q = '"'
+    return f"({col} in ({','.join(q + c + q for c in codes6)}))"
+
+
+def fetch_lhb_for_codes(codes6):
+    """监控股最新一期龙虎榜，返回 (交易日 YYYY-MM-DD, [(code, name, 净买亿, 理由), ...])。
+
+    只取最新 TRADE_DATE 那一批（盘后当天出当天，次日早晨可补发前一日），
+    同一只票多条上榜理由合并成一条，净买额取最大值。
+    """
+    rows = _em_dc_get("RPT_DAILYBILLBOARD_DETAILSNEW", columns="ALL",
+                      filt=_em_code_filter(codes6), sort="TRADE_DATE", size=100)
+    if not rows:
+        return "", []
+    latest = max(str(r.get("TRADE_DATE") or "")[:10] for r in rows)
+    merged = {}
+    for r in rows:
+        if str(r.get("TRADE_DATE") or "")[:10] != latest:
+            continue
+        code = str(r.get("SECURITY_CODE") or "").strip()
+        if code not in codes6:
+            continue
+        net = _num(r.get("BILLBOARD_NET_AMT"))
+        net_yi = net / 1e8 if net is not None else None
+        why = str(r.get("EXPLANATION") or "").strip()
+        item = merged.get(code)
+        if item is None:
+            merged[code] = {"code": code, "name": str(r.get("SECURITY_NAME_ABBR") or code),
+                            "net": net_yi, "reasons": [why] if why else []}
+        else:
+            if net_yi is not None and (item["net"] is None or abs(net_yi) > abs(item["net"])):
+                item["net"] = net_yi
+            if why and why not in item["reasons"]:
+                item["reasons"].append(why)
+    out = []
+    for code in codes6:
+        if code in merged:
+            m = merged[code]
+            out.append((code, m["name"], m["net"], "；".join(m["reasons"][:2])))
+    return latest, out
+
+
+def fetch_ann_for_codes(codes6, now):
+    """监控股最新公告（东财公告流），返回 [{art_code, code, name, date, title, cat}, ...]。"""
+    cutoff = (now - timedelta(days=ANN_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    url = ("https://np-anotice-stock.eastmoney.com/api/security/ann"
+           "?sr=-1&page_size=50&page_index=1&ann_type=A&client_source=web&stock_list="
+           + ",".join(codes6))
+    j = json.loads(_http_get(url, timeout=12,
+                             extra_headers={"Referer": "https://data.eastmoney.com/"}
+                             ).decode("utf-8", "ignore"))
+    out, seen = [], set()
+    for x in (j.get("data") or {}).get("list") or []:
+        art = str(x.get("art_code") or "")
+        date = str(x.get("notice_date") or "")[:10]
+        if not art or art in seen or date < cutoff:
+            continue
+        cs = x.get("codes") or []
+        hit = next((str(c.get("stock_code") or "") for c in cs
+                    if str(c.get("stock_code") or "") in codes6), None)
+        if not hit:
+            continue
+        seen.add(art)
+        cols = x.get("columns") or []
+        cat = str(cols[0].get("column_name") or "") if cols else ""
+        out.append({"art_code": art, "code": hit,
+                    "name": str(x.get("title") or "").split(":")[0].strip(),
+                    "date": date, "title": str(x.get("title") or "").strip(), "cat": cat})
+        if len(out) >= ANN_MAX_LINES:
+            break
+    return out
+
+
+def fetch_predict_for_codes(codes6, now):
+    """监控股近期业绩预告（东财），同一次预告只保留「归母净利润」口径。"""
+    cutoff = (now - timedelta(days=ANN_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    filt = (_em_code_filter(codes6)
+            + f"(NOTICE_DATE>='{cutoff}')")
+    rows = _em_dc_get("RPT_PUBLIC_OP_NEWPREDICT", columns="ALL", filt=filt,
+                      sort="NOTICE_DATE", size=100)
+    net_rows = [r for r in rows if "归属于上市公司股东的净利润" in str(r.get("PREDICT_FINANCE") or "")]
+    rows = net_rows or rows
+    out, seen = [], set()
+    for r in rows:
+        code = str(r.get("SECURITY_CODE") or "")
+        date = str(r.get("NOTICE_DATE") or "")[:10]
+        key = (code, date, str(r.get("REPORT_DATE") or "")[:10])
+        if code not in codes6 or key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out[:ANN_MAX_LINES]
+
+
+def fetch_lift_for_codes(codes6, now):
+    """监控股未来 LIFT_AHEAD_DAYS 天内的限售解禁（东财）。"""
+    today = now.strftime("%Y-%m-%d")
+    end = (now + timedelta(days=LIFT_AHEAD_DAYS)).strftime("%Y-%m-%d")
+    filt = (_em_code_filter(codes6)
+            + f"(FREE_DATE>='{today}')(FREE_DATE<='{end}')")
+    rows = _em_dc_get("RPT_LIFT_STAGE", columns="ALL", filt=filt,
+                      sort="FREE_DATE", order="1", size=20)
+    return [r for r in rows if str(r.get("SECURITY_CODE") or "") in codes6][:5]
+
+
+def run_event_alerts(state, now, rules, force=False):
+    """监控股事件类提醒：龙虎榜 + 公告/业绩预告/解禁，返回 (消息行, 数据源标签)。
+
+    每条按稳定键写入 state['fired']；调用方在钉钉推送失败时回滚 fired，
+    保证不漏报也不重复。单类接口异常不影响其它类别。
+    """
+    codes6 = _codes6(rules)
+    if not codes6:
+        return [], ""
+    fired = state["fired"]
+    lines, sources = [], []
+
+    def add_line(src, text, key):
+        if key in fired:
+            log(f"{src} {key} 今日/本期已提醒，跳过")
+            return
+        fired[key] = f"{now:%H:%M:%S}"
+        lines.append(f"- {fmt_type(src)} {text}")
+        if src not in sources:
+            sources.append(src)
+
+    if LHB_ENABLED:
+        try:
+            trade_date, rows = fetch_lhb_for_codes(codes6)
+            for code, name, net, why in rows:
+                amt = f"**{net:+.2f}亿**" if net is not None else "净额-"
+                day = "" if trade_date == now.strftime("%Y-%m-%d") else f"{trade_date} "
+                add_line("东财龙虎榜",
+                         f"{fmt_stock(name, code)} {day}净买 {amt}"
+                         + (f"（{why}）" if why else ""),
+                         f"lhb|{trade_date}|{code}")
+            log(f"东财龙虎榜：最新 {trade_date or '-'}，监控股命中 {len(rows)} 只")
+        except Exception as e:
+            log(f"监控股龙虎榜抓取失败（不影响其它信号）：{type(e).__name__}: {e}")
+
+    if ANN_ENABLED:
+        try:
+            for a in fetch_ann_for_codes(codes6, now):
+                day = "" if a["date"] == now.strftime("%Y-%m-%d") else f"{a['date']} "
+                title = a["title"]
+                if a["name"] and title.startswith(a["name"] + ":"):
+                    title = title[len(a["name"]) + 1:]
+                tag = f"【{a['cat']}】" if a["cat"] else ""
+                add_line("东财公告",
+                         f"{fmt_stock(a['name'] or a['code'], a['code'])} {day}{tag}{title}",
+                         f"ann|{a['art_code']}")
+        except Exception as e:
+            log(f"监控股公告抓取失败（不影响其它信号）：{type(e).__name__}: {e}")
+
+        try:
+            for r in fetch_predict_for_codes(codes6, now):
+                code = str(r.get("SECURITY_CODE") or "")
+                name = str(r.get("SECURITY_NAME_ABBR") or code)
+                date = str(r.get("NOTICE_DATE") or "")[:10]
+                ptype = str(r.get("PREDICT_TYPE") or "业绩预告")
+                lo, hi = _num(r.get("ADD_AMP_LOWER")), _num(r.get("ADD_AMP_UPPER"))
+                amp = ""
+                if lo is not None and hi is not None:
+                    amp = f"，同比 {lo:+.1f}%~{hi:+.1f}%"
+                elif lo is not None:
+                    amp = f"，同比 {lo:+.1f}%"
+                add_line("东财业绩预告",
+                         f"{fmt_stock(name, code)} {date} {ptype}{amp}",
+                         f"predict|{code}|{date}|{r.get('REPORT_DATE')}")
+        except Exception as e:
+            log(f"监控股业绩预告抓取失败（不影响其它信号）：{type(e).__name__}: {e}")
+
+        try:
+            for r in fetch_lift_for_codes(codes6, now):
+                code = str(r.get("SECURITY_CODE") or "")
+                name = str(r.get("SECURITY_NAME_ABBR") or code)
+                date = str(r.get("FREE_DATE") or "")[:10]
+                cap = _num(r.get("LIFT_MARKET_CAP"))
+                cap_txt = f"约 {cap / 1e4:.1f}亿" if cap is not None else "-"
+                ratio = _num(r.get("TOTALSHARES_RATIO"))
+                ratio_txt = f"（占总股本 {ratio * 100:.2f}%）" if ratio is not None else ""
+                add_line("东财限售解禁",
+                         f"{fmt_stock(name, code)} {date} 解禁 {cap_txt}{ratio_txt}",
+                         f"lift|{code}|{date}|{r.get('LIFT_MARKET_CAP')}")
+        except Exception as e:
+            log(f"监控股限售解禁抓取失败（不影响其它信号）：{type(e).__name__}: {e}")
+
+    return lines, "＋".join(sources)
+
+
+def _em_zt_pool(kind, date8):
+    """东财涨停池/炸板池，返回 (总数, pool 列表)。kind: ZT / ZB。"""
+    api = "getTopicZTPool" if kind == "ZT" else "getTopicZBPool"
+    url = ("https://push2ex.eastmoney.com/" + api
+           + "?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
+           + f"&Pageindex=0&pagesize=200&sort=fbt%3Aasc&date={date8}")
+    j = json.loads(_http_get(url, timeout=12,
+                             extra_headers={"Referer": "https://data.eastmoney.com/"}
+                             ).decode("utf-8", "ignore"))
+    d = j.get("data") or {}
+    pool = d.get("pool") or []
+    return int(d.get("tc") or len(pool)), pool
+
+
+def _ths_zt_themes(date8, top_n):
+    """同花顺涨停池的「reason_type」题材标签统计，失败返回空列表不中断摘要。"""
+    url = ("https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool"
+           "?page=1&limit=100&field=199112,10,9001,330323,330324,330325,9002,330329,"
+           "133971,133970,1968584,3475914,9003,9004&filter=HS,GEM2STAR"
+           f"&order_field=330324&order_type=0&date={date8}")
+    j = json.loads(_http_get(url, timeout=10,
+                             extra_headers={"Referer": "https://data.10jqka.com.cn/"}
+                             ).decode("utf-8", "ignore"))
+    counts = {}
+    for x in (j.get("data") or {}).get("info") or []:
+        for tag in str(x.get("reason_type") or "").replace("、", "+").split("+"):
+            tag = tag.strip()
+            if tag:
+                counts[tag] = counts.get(tag, 0) + 1
+    return [k for k, _ in sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:top_n]]
+
+
+def run_zt_summary(state, now):
+    """涨停/炸板/连板摘要，每天按 ZT_SUMMARY_TIMES 推两次（默认 11:30、14:45）。
+
+    一次汇总成一条并入「其它提醒」，避免盘中逐条刷屏；按日期+时点去重，
+    推送失败时由主流程回滚 fired 键，下一轮补发。
+    """
+    if not ZT_SUMMARY_ENABLED:
+        return [], ""
+    fired = state["fired"]
+    today = now.strftime("%Y-%m-%d")
+    hit_slot = ""
+    for raw in ZT_SUMMARY_TIMES.split(","):
+        slot = raw.strip()
+        try:
+            hh, mm = (int(x) for x in slot.split(":"))
+        except (ValueError, AttributeError):
+            continue
+        start = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if start <= now <= start + timedelta(minutes=ZT_SUMMARY_WINDOW):
+            if f"ztsummary|{today}|{slot}" not in fired:
+                hit_slot = slot
+            break
+    if not hit_slot:
+        return [], ""
+
+    date8 = now.strftime("%Y%m%d")
+    zt_n, zt_pool = _em_zt_pool("ZT", date8)
+    zb_n, _ = _em_zt_pool("ZB", date8)
+    total = zt_n + zb_n
+    rate = f"{zb_n / total * 100:.0f}%" if total else "-"
+    lbs = [int(_num(x.get("lbc")) or 1) for x in zt_pool]
+    max_lb = max(lbs) if lbs else 0
+    multi = sum(1 for v in lbs if v >= 2)
+    top_names = sorted(
+        zt_pool,
+        key=lambda x: (int(_num(x.get("lbc")) or 1), _num(x.get("fund")) or 0),
+        reverse=True)[:3]
+    top_txt = "、".join(f"{str(x.get('n') or '').replace(' ', '')}"
+                       f"({int(_num(x.get('lbc')) or 1)}板)" for x in top_names)
+    themes = []
+    try:
+        themes = _ths_zt_themes(date8, ZT_SUMMARY_THEMES)
+    except Exception as e:
+        log(f"同花顺涨停原因统计失败（不影响摘要）：{type(e).__name__}: {e}")
+
+    line = (f"- {fmt_type('东财涨停摘要')} {hit_slot}｜涨停 **{zt_n}家** / 炸板 **{zb_n}家**"
+            f"（炸板率 {rate}）｜最高 {max_lb}连板"
+            + (f"：{top_txt}" if top_txt else "")
+            + f"｜2连板及以上 {multi}家"
+            + (f"｜热门题材：{'、'.join(themes)}" if themes else ""))
+    fired[f"ztsummary|{today}|{hit_slot}"] = f"{now:%H:%M:%S}"
+    log(f"东财涨停摘要：涨停 {zt_n} / 炸板 {zb_n}，最高 {max_lb} 连板，题材 {'、'.join(themes)}")
+    return [line], "东财涨停池" + ("＋同花顺涨停池" if themes else "")
+
+
+def run_post_close(now):
+    """盘后分支（cron 交易日 17:30）：只跑监控股龙虎榜 + 公告/业绩预告/解禁。
+
+    与盘中 50 轮完全隔离，不抓分钟线、不跑买卖信号，耗时约 10-20 秒。
+    若当天龙虎榜尚未发布，次日盘中事件检查仍会按最新交易日补发一次。
+    """
+    rules = load_rules(RULES_RAW)
+    if not rules:
+        log("盘后事件检查：监控清单为空，退出")
+        return 0
+    state = load_state()
+    fired_before = dict(state["fired"])
+    lines, src = run_event_alerts(state, now, rules, force=True)
+    if not lines:
+        log("盘后事件检查：无新增提醒")
+        save_state(state)
+        return 0
+    text = (f"### {DINGTITLE}\n\n"
+            + "\n".join(lines)
+            + f"\n\n> 数据源：{src or '东方财富'}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+    if KEYWORD and KEYWORD not in text:
+        text += f"\n\n<!-- {KEYWORD} -->"
+    ok = send_dingtalk(DINGTITLE, text)
+    if ok:
+        log(f"盘后事件推送成功，共 {len(lines)} 条告警")
+    else:
+        state["fired"] = fired_before
+        log("盘后事件推送失败，已回滚去重键，下一轮重试")
+    save_state(state)
+    return 0 if ok else 1
+
+
 def run_auction(now, state):
     """早盘集合竞价选股：仅在 AUCTION_TIME 附近 ±3 分钟那轮执行，每天一次。
 
@@ -4158,6 +4526,11 @@ def main():
                 return 0
         return run_report(REPORT_RUN, now)
 
+    # 盘后事件分支：cron-job 交易日 17:30 传 post_close=true 触发，
+    # 只跑监控股龙虎榜 + 公告/业绩预告/解禁，不跑盘中分时监控。
+    if POST_CLOSE:
+        return run_post_close(now)
+
     # 14:45 强烈推荐强制分支：由 workflow_dispatch 传 strong_pick=true 触发，
     # 无视交易时段与当天去重，只跑强推一条（便于收盘后演示/测试，不跑整轮常规监控）。
     if STRONG_PICK_ENABLED and STRONG_PICK_FORCE and not REPORT_RUN:
@@ -4452,6 +4825,29 @@ def main():
     else:
         log(f"本轮跳过市场情绪（每 {SENTIMENT_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
 
+    # 涨停/炸板摘要：每天两次（默认 11:30、14:45），一次汇总成一条并入其它提醒
+    zt_source = ""
+    try:
+        zt_lines, zt_source = run_zt_summary(state, now)
+        hits.extend(zt_lines)
+    except Exception as e:
+        log(f"涨停摘要异常（不影响其它信号）：{type(e).__name__}: {e}")
+
+    # 监控股事件类提醒（龙虎榜 + 公告/业绩预告/解禁）：每 EVENT_ALERT_MINUTES 查一次，
+    # 盘后 17:30 另有独立 post_close 分支兜底，去重键保证两处不重复推。
+    event_lines, event_source = [], ""
+    event_due = _interval_due(state, "events", EVENT_ALERT_MINUTES, now,
+                              FORCE_RUN or EVENT_FORCE)
+    if event_due:
+        state["last_check"]["events"] = now.timestamp()
+        try:
+            event_lines, event_source = run_event_alerts(state, now, rules)
+            hits.extend(event_lines)
+        except Exception as e:
+            log(f"监控股事件提醒异常（不影响其它信号）：{type(e).__name__}: {e}")
+    else:
+        log(f"本轮跳过事件类提醒（每 {EVENT_ALERT_MINUTES} 分钟检查一次，{now:%H:%M}）")
+
     # 14:45 强烈推荐：三类跃升点名个股累积成候选池，到点按涨幅挑前 N 独立推一条。
     # 独立推送、独立去重（state strong_pick_done），不与其它提醒混推。
     strong_force = FORCE_RUN or STRONG_PICK_FORCE
@@ -4564,7 +4960,8 @@ def main():
         if sig_source and (not SIGNAL_SOLO_PUSH or normal_lines):
             src_parts.append(sig_source)
         for extra in (move_source, level_source, picker_source, auction_source,
-                      hot_source, sector_source, concept_source, kpl_source, sentiment_source):
+                      hot_source, sector_source, concept_source, kpl_source, sentiment_source,
+                      zt_source, event_source):
             if extra:
                 src_parts.append(extra)
         src_parts = [p for p in src_parts if p]
