@@ -2735,10 +2735,11 @@ def _fmt_sector_leaders(code, fallback_leader="", cache=None):
 # 行业 / 概念两套轮动的参数：数据源 t 值、state 键、提示文案、开关与强制位。
 SECTOR_MODES = {
     "industry": {"board_type": 2, "prev": "sector_prev", "top": "sector_top",
-                 "tag": "板块", "label": "行业板块", "prefix": "sector",  # 保持旧去重键兼容
+                 "tag": "板块", "src": "东财", "label": "行业板块",
+                 "prefix": "sector",  # 保持旧去重键兼容
                  "enabled": lambda: SECTOR_ENABLED, "force": lambda: SECTOR_FORCE},
     "concept": {"board_type": 3, "prev": "concept_prev", "top": "concept_top",
-                "tag": "概念", "label": "概念板块", "prefix": "concept",
+                "tag": "概念", "src": "东财", "label": "概念板块", "prefix": "concept",
                 "enabled": lambda: CONCEPT_ENABLED,
                 "force": lambda: SECTOR_FORCE or CONCEPT_FORCE},
 }
@@ -2790,7 +2791,7 @@ def run_sector(state, now, mode="industry"):
             lead_text = _fmt_sector_leaders(code, leader, leader_cache)
             parts.append(f"{i}.{fmt_sector(name)} {_fmt_pct(pct)}"
                          + (f"（领涨 {lead_text}）" if lead_text else ""))
-        lines.append(f"- {fmt_type(cfg['tag'] + '前三')} " + "｜".join(parts))
+        lines.append(f"- {fmt_type(cfg['src'] + cfg['tag'] + '前三')} " + "｜".join(parts))
         log(f"{cfg['label']}前三变化：{' / '.join(parts)}")
 
     # 2) 排名跃升：与上轮快照比较，只在前 SECTOR_POOL 名内比较，过滤尾部噪声
@@ -2826,7 +2827,7 @@ def run_sector(state, now, mode="industry"):
         # 失败则回退到榜单自带的 f128 领涨股名
         lead_text = _fmt_sector_leaders(code, info["l"], leader_cache)
         lines.append(
-            f"- {fmt_type(cfg['tag'] + '跃升')} {fmt_sector(info['n'])}：{arrow}（{desc}），"
+            f"- {fmt_type(cfg['src'] + cfg['tag'] + '跃升')} {fmt_sector(info['n'])}：{arrow}（{desc}），"
             f"涨幅 **{_fmt_pct(info['p'])}**"
             + (f"，领涨 {lead_text}" if lead_text else "")
         )
