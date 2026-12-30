@@ -2413,9 +2413,9 @@ def run_kpl(state, now):
             hot_txt = f"情绪{hot}"
         return f"{zt}｜{lb}｜{hot_txt}"
 
-    if not prev:   # 首轮/跨日首轮：建基线，播报一次概览
+    if not prev or KPL_FORCE:   # 首轮/跨日首轮或手动强制：建基线，播报一次概览
         key = f"kplbrief|{now:%Y-%m-%d}"
-        if KPL_FIRST_BRIEF and key not in fired:
+        if KPL_FIRST_BRIEF and (KPL_FORCE or key not in fired):
             fired[key] = f"{now:%H:%M:%S}"
             lines.append(f"- {fmt_type('开盘啦风口')} 题材强度前三：{_kpl_top_text(top)}")
             if senti:

@@ -63,6 +63,14 @@ on:
         options:
           - 'false'
           - 'true'
+      kpl_force:
+        description: '强制播报一次开盘啦题材前三与领涨股（用于测试/诊断）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
       auction_force:
         description: '强制抓一次集合竞价选股（忽略时间窗口，用于测试）'
         required: false
@@ -249,6 +257,7 @@ jobs:
           KPL_FIRST_BRIEF: ${{ secrets.KPL_FIRST_BRIEF }}
           KPL_LEADER_ENABLED: ${{ secrets.KPL_LEADER_ENABLED }}
           KPL_LEADER_SHOW_N: ${{ secrets.KPL_LEADER_SHOW_N }}
+          KPL_FORCE: ${{ github.event.inputs.kpl_force == 'true' && '1' || '' }}
           # 选填：板块轮动（默认开启，行业板块前三+排名快速上升）
           SECTOR_ENABLED: ${{ secrets.SECTOR_ENABLED }}
           SECTOR_TYPE: ${{ secrets.SECTOR_TYPE }}
