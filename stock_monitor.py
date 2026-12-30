@@ -194,15 +194,16 @@ KEYWORD = env("DINGTALK_KEYWORD", "股价预警")
 # 2026-12-25：移除万向钱潮000559；新增英洛华000795（当前 7 只）。
 # 2026-12-28：新增启明星辰002439/深信服300454（当前 9 只）。
 # 2026-12-29：移除机器人ETF景顺159559/彤程新材603650（当前 7 只）。
+# 2026-12-30：移除双环传动002472/奥普光电002338；新增新宙邦300037/当升科技300073（当前 7 只）。
 # 想改价位或加标的，优先在 GitHub Secrets 里覆盖 STOCK_RULES，不必改代码
 DEFAULT_RULES = "\n".join([
     "sz000636,风华高科,,",
-    "sz002472,双环传动,,",
     "sh562590,半导体设备ETF华夏,,",
-    "sz002338,奥普光电,,",
     "sz000795,英洛华,,",
     "sz002439,启明星辰,,",
     "sz300454,深信服,,",
+    "sz300037,新宙邦,,",
+    "sz300073,当升科技,,",
 ])
 # 监控清单文件（2026-12-16 新增）：手机上用 GitHub App 编辑仓库内 watchlist.txt
 # 加/删一行即可增删监控标的，保存后下一次定时轮次自动生效，无需改代码或 Secret。
@@ -497,7 +498,7 @@ def _signal_past_cutoff(now):
 # MENTION_MOBILES 逗号分隔手机号，顺序与 MENTION_TEXT 里的人对应；被@人必须在群内。
 MENTION_ENABLED = env("MENTION_ENABLED", "1") != "0"
 MENTION_STOCKS = tuple(x.strip() for x in env(
-    "MENTION_STOCKS", "双环传动,风华高科,半导体设备ETF华夏,562590,启明星辰"
+    "MENTION_STOCKS", "风华高科,半导体设备ETF华夏,562590,启明星辰"
 ).replace("，", ",").split(",") if x.strip())
 MENTION_TEXT = env("MENTION_TEXT", "@邹国威")
 MENTION_MOBILES = tuple(x.strip() for x in env(
@@ -543,7 +544,7 @@ REPORT_SUCCESS_FLAT_PCT = _env_float("REPORT_SUCCESS_FLAT_PCT", 0.05)
 # 观察「上午尾盘卖出偏弱 / 14:00-14:30 买入偏强」是否稳定，不作为调参依据。设 0 关闭。
 REPORT_TIME_SLOT = env("REPORT_TIME_SLOT", "1") != "0"
 # 按标的榜数量（2026-12-15）：日报/周报/月报「按标的」榜从前12扩大到20。
-# 4 只 @名单票单独成组展示且不受数量截断（信号少的重点票也保证出现）。
+# 3 只 @名单票单独成组展示且不受数量截断（信号少的重点票也保证出现）。
 # 设 0 回退旧行为（榜取前12、无单独分组）。
 REPORT_STOCK_TOPN = _env_int("REPORT_STOCK_TOPN", 20) or 12
 # 明细默认不展示（2026-12-10 起只出统计+成功率，周报额外给优化建议）；
@@ -2286,7 +2287,9 @@ def fetch_kpl_theme_leaders(plate_code, plate_name, n=None):
     try:
         j = _kpl_post({"c": "ConceptionPoint", "a": "BKFenShiZhiBo",
                        "PlateID": str(plate_code), "apiv": "w35", "PhoneOSNew": "1"})
-        for ev in (j.get("list") or [])[:30]:
+        _evs = j.get("list") or []
+        log(f"开盘啦题材直播 {plate_name}：事件 {len(_evs)} 条，errcode={j.get('errcode')}")
+        for ev in _evs[:30]:
             sc = str(ev.get("StockID") or "").strip()
             nm = str(ev.get("StockName") or "").strip()
             if not sc or _is_excluded_leader(sc, nm):
@@ -2313,7 +2316,9 @@ def fetch_kpl_theme_leaders(plate_code, plate_name, n=None):
         out = ranked[:n]
     if len(out) < n and plate_name:
         try:
-            bk = _kpl_em_board_map().get(str(plate_name).strip())
+            bk_map = _kpl_em_board_map()
+            bk = bk_map.get(str(plate_name).strip())
+            log(f"开盘啦领涨股补足 {plate_name}：东财概念映射 {len(bk_map)} 个，匹配 {bk or '无'}")
             if bk:
                 have = {x[2] for x in out}
                 for nm, pct, sc, price, _score, _tag in fetch_sector_leaders(bk, SECTOR_LEADER_N):
@@ -2329,6 +2334,8 @@ def fetch_kpl_theme_leaders(plate_code, plate_name, n=None):
     _KPL_LEADER_CACHE[str(plate_code)] = (ts, out)
     if out:
         log(f"开盘啦题材领涨股 {plate_name}：{', '.join(x[0] for x in out)}")
+    else:
+        log(f"开盘啦题材领涨股 {plate_name}：无可用个股（直播合格候选 {len(cands)} 只）")
     return out
 
 
