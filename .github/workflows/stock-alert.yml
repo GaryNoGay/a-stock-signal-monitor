@@ -129,6 +129,14 @@ on:
         options:
           - 'false'
           - 'true'
+      zt_force:
+        description: '强制演示一次 11:30 涨停/炸板摘要（单条推送，不跑常规监控）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -345,6 +353,7 @@ jobs:
           ZT_SUMMARY_TIMES: ${{ secrets.ZT_SUMMARY_TIMES }}
           ZT_SUMMARY_WINDOW: ${{ secrets.ZT_SUMMARY_WINDOW }}
           ZT_SUMMARY_THEMES: ${{ secrets.ZT_SUMMARY_THEMES }}
+          ZT_SUMMARY_FORCE: ${{ github.event.inputs.zt_force == 'true' && '1' || '' }}
           EVENT_ALERT_MINUTES: ${{ secrets.EVENT_ALERT_MINUTES }}
           ANN_LOOKBACK_DAYS: ${{ secrets.ANN_LOOKBACK_DAYS }}
           LIFT_AHEAD_DAYS: ${{ secrets.LIFT_AHEAD_DAYS }}

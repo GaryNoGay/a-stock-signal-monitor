@@ -347,8 +347,9 @@ EVENT_ALERT_MINUTES = _env_int("EVENT_ALERT_MINUTES", 15)
 ANN_LOOKBACK_DAYS = _env_int("ANN_LOOKBACK_DAYS", 2)    # 公告/业绩预告回看天数
 LIFT_AHEAD_DAYS = _env_int("LIFT_AHEAD_DAYS", 7)        # 解禁提前提醒天数
 ANN_MAX_LINES = _env_int("ANN_MAX_LINES", 5)            # 每轮公告最多展示条数
-POST_CLOSE = env("POST_CLOSE") == "1"                   # 盘后单跑分支（cron 17:30）
+POST_CLOSE = env("POST_CLOSE") == "1"                   # 盘后单跑分支（cron 17:45）
 EVENT_FORCE = env("EVENT_FORCE") == "1"                 # 手动强制检查事件类提醒
+ZT_SUMMARY_FORCE = env("ZT_SUMMARY_FORCE") == "1"       # 手动强制演示一次 11:30 涨停摘要
 
 # 板块轮动监控（复现通达信 .401 板块轮动的核心：板块涨幅排名 + 排名变化）
 # 数据源用东方财富板块行情（免费、无需密钥），industry=行业板块 / concept=概念板块
@@ -4530,6 +4531,29 @@ def main():
     # 只跑监控股龙虎榜 + 公告/业绩预告/解禁，不跑盘中分时监控。
     if POST_CLOSE:
         return run_post_close(now)
+
+    # 涨停摘要演示分支：workflow_dispatch 传 zt_force=true，以 11:30 时点文案
+    # 单独跑一次并推钉钉，不跑常规盘中监控、不写入 state（避免污染真实去重）。
+    if ZT_SUMMARY_FORCE and not REPORT_RUN:
+        demo_now = now.replace(hour=11, minute=30, second=0, microsecond=0)
+        log(f"强制触发涨停摘要演示（{demo_now:%Y-%m-%d 11:30} 时点文案）")
+        st = load_state()
+        st["fired"].pop(f"ztsummary|{demo_now:%Y-%m-%d}|11:30", None)
+        try:
+            zt_lines, zt_src = run_zt_summary(st, demo_now)
+            if zt_lines:
+                text = (f"### {DINGTITLE}\n\n"
+                        + "\n".join(zt_lines)
+                        + f"\n\n> 数据源：{zt_src or '东财涨停池'}｜{now:%Y-%m-%d %H:%M:%S} (UTC+8)")
+                if KEYWORD and KEYWORD not in text:
+                    text += f"\n\n<!-- {KEYWORD} -->"
+                ok = send_dingtalk(DINGTITLE, text)
+                log(f"涨停摘要演示推送：{'成功' if ok else '失败'}")
+            else:
+                log("涨停摘要演示：无内容")
+        except Exception as e:
+            log(f"涨停摘要演示异常：{type(e).__name__}: {e}")
+        return 0
 
     # 14:45 强烈推荐强制分支：由 workflow_dispatch 传 strong_pick=true 触发，
     # 无视交易时段与当天去重，只跑强推一条（便于收盘后演示/测试，不跑整轮常规监控）。
