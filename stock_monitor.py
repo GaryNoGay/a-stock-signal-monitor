@@ -145,6 +145,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -1971,6 +1972,8 @@ def run_hot(state, now):
         for rank, (code, name, rate, rise, pop, concepts) in enumerate(top, 1):
             if code in prev:
                 continue        # 之前就在前N，不是新面孔
+            if _is_excluded_leader(code, name):
+                continue        # 统一剔除科创/北证/ST/B股，且不留去重键
             key = f"hot|{code}"
             if key in fired:
                 log(f"热榜新面孔 {name}({code}) 今日 {fired[key]} 已提醒，跳过")
@@ -1983,7 +1986,7 @@ def run_hot(state, now):
                 rise_s, rate_s = str(rise), str(rate)
             extra = " ".join(x for x in (pop, concepts) if x)
             lines.append(
-                f"- {fmt_type('热榜新面孔')} 第{rank}名 {fmt_stock(name, code)}"
+                f"- {fmt_type('同花顺热榜新面孔')} 第{rank}名 {fmt_stock(name, code)}"
                 f"涨幅 **{rise_s}**，热度 {rate_s}"
                 + (f"，{extra}" if extra else "")
             )
@@ -1999,6 +2002,8 @@ def run_hot(state, now):
     if rank_prev:   # 首轮（含跨日首轮）只建基线，避免整张榜单被当成跃升
         rises = []
         for code, v in cur_rank.items():
+            if _is_excluded_leader(code, v['n']):
+                continue   # 统一剔除科创/北证/ST/B股，再参与前三排序
             pinfo = rank_prev.get(code)
             if not pinfo:
                 continue   # 新进榜单由「新面孔」负责提醒，不算跃升
@@ -2011,13 +2016,15 @@ def run_hot(state, now):
                 rises.append((rise, code, v, prank))
         rises.sort(key=lambda x: x[0], reverse=True)
         for rise, code, v, prank in rises[:HOT_RANK_TOP]:
+            if _is_excluded_leader(code, v['n']):
+                continue        # 统一剔除科创/北证/ST/B股，且不留去重键
             key = f"hotrank|{code}"
             if key in fired:
                 log(f"人气跃升 {v['n']}({code}) 今日 {fired[key]} 已提醒，跳过")
                 continue
             fired[key] = f"{now:%H:%M:%S}"
             lines.append(
-                f"- {fmt_type('人气飙升')} {fmt_stock(v['n'], code)}"
+                f"- {fmt_type('同花顺人气飙升')} {fmt_stock(v['n'], code)}"
                 f"第{prank}名 → 第{v['r']}名"
                 f"（↑{rise}位），涨幅 **{_fmt_pct(v['p'])}**"
             )
@@ -2124,6 +2131,8 @@ def run_em_hot(state, now):
         return [], rank_snapshot
     rises = []
     for code, r in cur_rank.items():
+        if _is_excluded_leader(code, ""):
+            continue   # 统一剔除科创/北证/B股，再参与跃升排序（名次仍按全榜）
         pinfo = rank_prev.get(code)
         if not isinstance(pinfo, dict):
             continue
@@ -2145,8 +2154,10 @@ def run_em_hot(state, now):
         if key in fired:
             log(f"东财人气飙升 {code} 今日 {fired[key]} 已提醒，跳过")
             continue
-        fired[key] = f"{now:%H:%M:%S}"
         name, pct = meta.get(code, ("", None))
+        if _is_excluded_leader(code, name):
+            continue        # 兜底剔除 ST/退市，且不留去重键
+        fired[key] = f"{now:%H:%M:%S}"
         label = fmt_stock(name, code) if name else str(code).upper()
         lines.append(
             f"- {fmt_type('东财人气飙升')} {label}第{prank}名 → 第{r}名"
@@ -2745,9 +2756,15 @@ def _fmt_sector_leaders(code, fallback_leader="", cache=None):
     if leaders:
         return _join_sector_leaders(leaders)
     name = str(fallback_leader or "").strip()
-    if name and "ST" not in name.upper() and "退" not in name:
-        return fmt_stock(name)
-    return ""
+    if not name or "ST" in name.upper() or "退" in name:
+        return ""
+    # f128 通常只给名称；若带代码或科创标识（-U/-W），同样挡掉科创/北证
+    m = re.search(r"(\d{6})", name)
+    if m and _is_excluded_leader(m.group(1), name):
+        return ""
+    if name.upper().endswith(("-U", "-W")):
+        return ""
+    return fmt_stock(name)
 
 
 # 行业 / 概念两套轮动的参数：数据源 t 值、state 键、提示文案、开关与强制位。
@@ -3048,7 +3065,7 @@ def run_market_sentiment(state, now):
         label_tone = "negative" if level == "red" else "neutral"
         idx_txt = "、".join(f"{n} {fmt_sentiment_pct(c)}" for n, _, c in index_changes)
         reasons_txt = "、".join(fmt_sentiment_reason(r) for r in reasons)
-        msg = (f"- {fmt_tone('市场情绪' + label, label_tone)} "
+        msg = (f"- {fmt_tone('腾讯/东财市场情绪' + label, label_tone)} "
                f"{fmt_tone('主要指数：', 'neutral')}{idx_txt} "
                f"{fmt_tone('；触发：', 'neutral')}{reasons_txt}")
         if breadth:
@@ -3376,8 +3393,12 @@ def run_zt_summary(state, now):
     lbs = [int(_num(x.get("lbc")) or 1) for x in zt_pool]
     max_lb = max(lbs) if lbs else 0
     multi = sum(1 for v in lbs if v >= 2)
+    # 涨停/炸板家数与连板高度保持全市场统计口径，仅列举的代表个股
+    # 统一剔除科创/北证/ST/B股（与板块领涨股、人气榜同口径）。
+    show_pool = [x for x in zt_pool
+                 if not _is_excluded_leader(str(x.get("c") or ""), str(x.get("n") or ""))]
     top_names = sorted(
-        zt_pool,
+        show_pool,
         key=lambda x: (int(_num(x.get("lbc")) or 1), _num(x.get("fund")) or 0),
         reverse=True)[:3]
     top_txt = "、".join(f"{str(x.get('n') or '').replace(' ', '')}"
@@ -3469,12 +3490,14 @@ def run_auction(now, state):
     state["fired"][day_key] = f"{now:%H:%M:%S}"
     lines = []
     if not hits:
-        lines.append(f"- {fmt_type('集合竞价选股')}：今日无标的符合竞价放量高开条件")
+        lines.append(f"- {fmt_type('东财竞价选股')}：今日无标的符合竞价放量高开条件")
         return lines, "东财竞价快照"
 
     for h in hits:
+        if _is_excluded_leader(h['code'], h['name']):
+            continue
         lines.append(
-            f"- {fmt_type('竞价选股')} {fmt_stock(h['name'], h['code'])}"
+            f"- {fmt_type('东财竞价选股')} {fmt_stock(h['name'], h['code'])}"
             f"竞价高开 **{h['auction_rise']:+.2f}%**，量比 {h['vol_ratio']:.2f}，"
             f"竞价额 {h['amount_wan']}万，流通市值 {h['mv_yi']}亿"
         )
@@ -3523,17 +3546,19 @@ def run_picker(now, state):
     rise_hits = stats.get("rise_hits") or []
     leader_hits = stats.get("rps_leader_hits") or []
     if not hits and not rise_hits and not leader_hits:
-        lines.append(f"- {fmt_type('全市场选股')}：今日无标的命中突破/回踩条件"
+        lines.append(f"- {fmt_type('东财全市场选股')}：今日无标的命中突破/回踩条件"
                      + ("（RPS 跃升/强势区间已关闭）"
                         if not stock_picker.RPS_RISE_ENABLED and not stock_picker.RPS_LEADER_ENABLED else ""))
         return lines, "东财日K线"
 
     for h in hits:
+        if _is_excluded_leader(h['code'], h['name']):
+            continue
         detail = ("当日放量突破" if h["signal"] == "突破"
                   else "突破后第 %s 天回踩" % h["days"])
         rps = h.get("rps")
         rps_s = f"，RPS **{rps}**" if rps is not None else ""
-        type_label = fmt_type(f"选股·{h['signal']}")
+        type_label = fmt_type(f"东财选股·{h['signal']}")
         lines.append(
             f"- {type_label} {fmt_stock(h['name'], h['code'])}"
             f"现价 **{h['price']:.2f}**，突破位 {h['level']:.2f}，{detail}{rps_s}"
@@ -3542,8 +3567,10 @@ def run_picker(now, state):
     # 第二组：RPS 排名跃升最快（与突破/回踩相互独立，可同时命中）
     if rise_hits:
         lookback = stock_picker.RPS_RISE_LOOKBACK
-        lines.append(f"- {fmt_type('选股·RPS跃升')}（近{lookback}个交易日相对强度排名上升最快）：")
+        lines.append(f"- {fmt_type('东财选股·RPS跃升')}（近{lookback}个交易日相对强度排名上升最快）：")
         for h in rise_hits:
+            if _is_excluded_leader(h['code'], h['name']):
+                continue
             lines.append(
                 f"  - {fmt_stock(h['name'], h['code'])}现价 **{h['price']:.2f}**，"
                 f"RPS {h['rps_prev']} → **{h['rps_now']}**（↑{h['rise']}位）"
@@ -3553,12 +3580,14 @@ def run_picker(now, state):
     if leader_hits:
         lo, hi = stock_picker.RPS_BAND_MIN, stock_picker.RPS_BAND_MAX
         lines.append(
-            f"- {fmt_type(f'选股·RPS强势区间 {lo}~{hi-1}（{len(leader_hits)}只）')}"
+            f"- {fmt_type(f'东财选股·RPS强势区间 {lo}~{hi-1}（{len(leader_hits)}只）')}"
             f"（全市场过去 {stock_picker.RPS_PERIOD} 日相对强度排名 {lo}~{hi-1}、"
             f"分数最低的 {len(leader_hits)} 只；RPS≥{hi} 算过热已剔除；"
             "已剔除ST/科创/北证/连续三年亏损，市值50-2000亿）："
         )
         for i, h in enumerate(leader_hits, 1):
+            if _is_excluded_leader(h['code'], h['name']):
+                continue
             lines.append(
                 f"  - {i}. {fmt_stock(h['name'], h['code'])}"
                 f"现价 **{h['price']:.2f}**，RPS **{h['rps']}**，"
