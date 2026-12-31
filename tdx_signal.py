@@ -775,6 +775,10 @@ def analyze(bars):
                     "close": c, "trend": t, "mid": m, "g": G[i],
                     "resist": (resist[i] if resist else None),
                     "absorb": absorb[i], "distrib": distrib[i],
+                    # 量能比 V/MA(V,5)：与超强买点五重过滤、回测量能分档同源，
+                    # 供 stock_monitor 的买点软分档使用（零新增请求、不改信号生成）
+                    "vol_ratio": (vols[i] / ma5vol[i]
+                                  if ma5vol[i] and ma5vol[i] > 0 else None),
                     "signals": signals})
     return out
 

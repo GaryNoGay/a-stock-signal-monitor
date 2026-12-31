@@ -492,6 +492,16 @@ NORMAL_SIGNAL_SOLO = env("NORMAL_SIGNAL_SOLO", "1") != "0"
 # 只是把要发的买卖消息拦下来。其它提醒（板块/人气/强烈推荐/情绪等）与收盘报告不受影响。
 # 设空串或 "23:59" 等效关闭（恢复推到收盘）；格式 "HH:MM"。
 SIGNAL_PUSH_CUTOFF = env("SIGNAL_PUSH_CUTOFF", "14:55")
+# 买点软分档（2026-12-31 上线，观察一个月；只调推送通道，不动信号生成/去重/统计）：
+#   ① 普通买点（★买/准备买入/低吸买点/下单买入）量能比 V/MA(V,5) < 1.2 → 仅记录不推送；
+#      回测偏低量 0.8~1.2 是最差区间（n=108、胜率33.3%、t=-3.50），≥1.2 胜率47.3%。
+#   ② 最弱三类买点（下单买入/准备买入/低吸买点）始终不占最高优先级 BS，只在普通通道；
+#      其中「下单买入」另受 tdx_signal.HIDE_ORDER_BUY=1 隐藏。
+# 超强/黄金买点原本已过五重过滤（V>MA(V,5)*1.2），保持最高优先级不变；卖点不受影响。
+# 设 BUY_VOL_GRADE_ENABLED=0 可随时恢复旧行为（普通买点全进普通通道）。
+BUY_VOL_GRADE_ENABLED = env("BUY_VOL_GRADE_ENABLED", "1") != "0"
+BUY_VOL_GRADE_RATIO = _env_float("BUY_VOL_GRADE_RATIO", 1.2)
+WEAK_BUY_NAMES = ("下单买入", "准备买入", "低吸买点")
 
 
 def _signal_past_cutoff(now):
@@ -1089,7 +1099,8 @@ def _count_tone(value, good_high, good_line, bad_line):
 
 
 def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=None,
-                      signals_out=None, normal_sell_out=None, normal_buy_out=None):
+                      signals_out=None, normal_sell_out=None, normal_buy_out=None,
+                      log_only_keys_out=None):
     """回放 1 分钟 K 线，检测通达信分时买卖指标信号。
 
     bars_out 传入 dict 时，会把每只标的已抓的分钟线回填，供「盘中异动」复用，
@@ -1098,6 +1109,8 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
     normal_sell_out 传入 list 时，「普通卖点（跌破阻力线）」写进该列表；
     normal_buy_out 传入 list 时，普通买点（★买/准备买入/低吸买点等）写进该列表；
     两者由 main 合并成一条「普通买卖点」独立钉钉。不传则仍并入 signals_out/hits（旧行为）。
+    log_only_keys_out 传入 set 时，买点软分档降为「仅记录」的去重键写进该集合：
+    信号照常追加到 state["signal_log"]、去重键随游标一起提交，但不进任何推送通道。
     每条触发信号同时追加一条明细到 state["signal_log"]，供收盘日/周/月总结读取。
     hits 返回其余信号（signals_out 不传时含全部）。
 
@@ -1200,13 +1213,16 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
 
         pending[code] = cursor
 
+        def sig_key(bar, s):
+            # cross 类按 bar 时间戳去重（一天可多次出现独立买点）；
+            # state 类按交易日去重（连续成立，一天只提醒一次）
+            return (f"{code}|sig|{s['name']}|day" if s["kind"] == "state"
+                    else f"{code}|sig|{s['name']}|{bar['ts']}")
+
         picked = []
         for bar in candidates:
             for s in bar["signals"]:
-                # cross 类按 bar 时间戳去重（一天可多次出现独立买点）；
-                # state 类按交易日去重（连续成立，一天只提醒一次）
-                key = (f"{code}|sig|{s['name']}|day" if s["kind"] == "state"
-                       else f"{code}|sig|{s['name']}|{bar['ts']}")
+                key = sig_key(bar, s)
                 if key in fired:
                     log(f"  -> {bar['hhmm']} {s['name']}（已提醒，跳过）")
                     continue
@@ -1252,10 +1268,27 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
             else:
                 n_buy = [(b, s) for b, s in picked
                          if s["side"] == "buy" and s["name"] in NORMAL_BUY_SIGNAL_NAMES]
+                # 软分档②：最弱三类买点永不进最高优先级通道（即使将来调整分组）
                 other = [(b, s) for b, s in picked
-                         if s["side"] == "buy" and s["name"] not in NORMAL_BUY_SIGNAL_NAMES]
+                         if s["side"] == "buy"
+                         and s["name"] not in NORMAL_BUY_SIGNAL_NAMES
+                         and s["name"] not in WEAK_BUY_NAMES]
                 if other:
                     buckets.append((other, label, side, "strong", signals_out))
+                # 软分档①：普通买点量能比 < 门槛 → 仅记录不推送（不影响 signal_log/去重）
+                if BUY_VOL_GRADE_ENABLED and n_buy:
+                    push_buy, log_only = [], []
+                    for b, s in n_buy:
+                        vr = b.get("vol_ratio")
+                        if vr is not None and vr < BUY_VOL_GRADE_RATIO:
+                            log_only.append((b, s))
+                            if log_only_keys_out is not None:
+                                log_only_keys_out.add(sig_key(b, s))
+                            log(f"  -> 买点软分档：{r['name']}({code}) {b['hhmm']} {s['name']}"
+                                f" 量比 {vr:.2f} < {BUY_VOL_GRADE_RATIO}，仅记录不推送")
+                        else:
+                            push_buy.append((b, s))
+                    n_buy = push_buy
                 if n_buy:
                     buckets.append((n_buy, label, side, "normal_buy", normal_buy_out))
 
@@ -4714,6 +4747,7 @@ def main():
     normal_buy_lines = []     # 普通买点（★买/准备买入/低吸买点等）
     signal_fired_keys = set()
     normal_fired_keys = set()  # 普通买卖点的 fired 键，跟「普通买卖点」这条推送一起回滚
+    log_only_fired_keys = set()  # 买点软分档「仅记录」的键，随游标一起提交、不绑推送通道
     fired_before_signal = dict(fired)
     # 尾盘静默：过了 SIGNAL_PUSH_CUTOFF 只计算/记录买卖信号，不推送。
     # 信号照常写 signal_log、照常推进游标与去重，收盘日报数据完整、次日正常重置。
@@ -4723,12 +4757,17 @@ def main():
             rules, state, now, prices, SNAPSHOT_CHANGES, bars_out=bars_cache,
             signals_out=sig_lines if SIGNAL_SOLO_PUSH else None,
             normal_sell_out=normal_sell_lines if NORMAL_SIGNAL_SOLO else None,
-            normal_buy_out=normal_buy_lines if NORMAL_SIGNAL_SOLO else None)
+            normal_buy_out=normal_buy_lines if NORMAL_SIGNAL_SOLO else None,
+            log_only_keys_out=log_only_fired_keys)
         if SIGNAL_SOLO_PUSH:
             # 只记录信号这一段时间新增的 fired 键，按通道分组便于分开提交/回滚。
-            # 普通买/卖点的 fired 键归 normal_fired_keys，跟「普通买卖点」推送走同一边。
+            # 普通买/卖点的 fired 键归 normal_fired_keys，跟「普通买卖点」推送走同一边；
+            # 买点软分档降为「仅记录」的键既不属于任何推送通道，也不随推送失败回滚，
+            # 而是随 sig_cursor 一起提交，避免下一轮重复写入 signal_log。
             normal_names = set(NORMAL_BUY_SIGNAL_NAMES) | {NORMAL_SELL_NEW_NAME}
             for k in set(fired) - set(fired_before_signal):
+                if k in log_only_fired_keys:
+                    continue
                 if any(f"|sig|{nm}|" in k for nm in normal_names):
                     normal_fired_keys.add(k)
                 else:
@@ -4750,6 +4789,7 @@ def main():
         normal_buy_lines = []
         signal_fired_keys = set()
         normal_fired_keys = set()
+        log_only_fired_keys = set()
         state["fired"] = fired_before  # 避免留下「已标记却没推送」的半个状态
 
     # 阻力线逼近预警：与普通卖点同源那条分时上轨，并入最高优先级 BS 提醒
@@ -5036,6 +5076,7 @@ def main():
 
     # ③ 分别提交/回滚：买卖信号与其它提醒各自独立，一边失败不影响另一边。
     #    某一边失败时只回滚那一边本轮新增的 fired 键，下一轮自动重试，避免漏报。
+    cursor_ok = signal_ok and normal_ok and (SIGNAL_SOLO_PUSH or other_ok)
     keep = dict(fired_before)
     for k, v in fired.items():
         if k in fired_before:
@@ -5047,10 +5088,14 @@ def main():
             # 普通买卖点的去重键跟着「普通买卖点」这条推送成功与否提交
             if normal_ok:
                 keep[k] = v
+        elif k in log_only_fired_keys:
+            # 软分档仅记录的买点：无推送通道，去重键与游标同步提交即可
+            if cursor_ok:
+                keep[k] = v
         elif other_ok:
             keep[k] = v
     state["fired"] = keep
-    if signal_ok and normal_ok and (SIGNAL_SOLO_PUSH or other_ok):
+    if cursor_ok:
         state["sig_cursor"].update(pending_cursors)
     elif pending_cursors:
         log("分时信号游标保持不动，下一轮将重新检查并重推")
