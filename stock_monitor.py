@@ -13,7 +13,7 @@
   2) 分时买卖提示指标：tdx_signal.py 复现通达信 1 分钟周期副图公式，
      逐根回放 320 根跨日 1 分钟 K 线，检测 ★买 / 下单买入 / 准备买入 /
      低吸买点 / ★卖 / 下单卖出 / 准备卖出 / 高抛卖点，共 8 类信号。
-     另叠加 2 类升级信号：买点+吸筹放量（VAR7 >= 本轮峰值×40%）→「超强买点」；
+     另叠加 2 类升级信号：买点+五重过滤（含底背离子档，detail 标注）→「黄金买点」；
      卖点+出货放量（镜像出货 VAR7 >= 本轮峰值×40%）→「超强卖点」。
      升级信号替换该分钟的普通信号，避免重复推送。
      云端每 5 分钟被唤醒时补算「自上次运行以来新增的分钟」，不漏信号，
@@ -957,8 +957,9 @@ def send_dingtalk(title, markdown_text, at_mobiles=None, at_user_ids=None):
 # 买入=红色系（黄金买点洋红 #C000C0 / 超强深红 #C00000 / 普通浅红 #FF6666）；
 # 卖出=绿色系（黄金卖点深绿 #008000 / 超强深绿 #008000 / 普通浅绿 #66CC66）。
 NORMAL_BUY_SIGNAL_NAMES = ("★买", "下单买入", "准备买入", "低吸买点")
-# 黄金买点：通达信 COLORMAGENTA（洋红），比超强买点更稀有，单列并着色
-STRONG_BUY_SIGNAL_NAMES = ("超强买点", "黄金买点")
+# 2026-12-31：原「超强买点」与「黄金买点」合并为一条「黄金买点」（洋红 #C000C0），
+# 是否带底背离仍保留在 signal detail 中，不再拆成两个信号名。
+STRONG_BUY_SIGNAL_NAMES = ("黄金买点",)
 GOLD_BUY_SIGNAL_NAMES = ("黄金买点",)
 NORMAL_SELL_SIGNAL_NAMES = ("★卖", "下单卖出", "准备卖出", "高抛卖点")
 STRONG_SELL_SIGNAL_NAMES = ("超强卖点",)
@@ -970,6 +971,15 @@ NORMAL_SELL_NEW_NAME = "普通卖点"
 MIDLINE_SELL_NAMES = NORMAL_SELL_SIGNAL_NAMES + STRONG_SELL_SIGNAL_NAMES
 BUY_SIGNAL_NAMES = NORMAL_BUY_SIGNAL_NAMES + STRONG_BUY_SIGNAL_NAMES
 SELL_SIGNAL_NAMES = MIDLINE_SELL_NAMES + (NORMAL_SELL_NEW_NAME,)
+
+# 历史兼容：云端 state 里 45 天内仍保留旧信号名「超强买点」的去重键与 signal_log。
+# 统一归一后再算去重键/统计，既防止合并当日重复推送，也避免报告分裂成两行。
+LEGACY_SIGNAL_ALIAS = {"超强买点": "黄金买点"}
+
+
+def canon_signal_name(name):
+    """把历史旧信号名归一为当前名称，保证去重与报告统计连续。"""
+    return LEGACY_SIGNAL_ALIAS.get(name, name)
 
 # 消息元素着色：股票名称蓝色（统一带代码）、板块名称紫色、提示类型橙色。
 STOCK_NAME_COLOR = "#1E90FF"
@@ -1105,7 +1115,7 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
 
     bars_out 传入 dict 时，会把每只标的已抓的分钟线回填，供「盘中异动」复用，
     避免为急涨急跌/放量再发一次请求（零新增请求）。
-    signals_out 传入 list 时，强信号（黄金/超强买点、黄金卖点）写进该列表（最高优先级推送）。
+    signals_out 传入 list 时，强信号（黄金买点、黄金卖点）写进该列表（最高优先级推送）。
     normal_sell_out 传入 list 时，「普通卖点（跌破阻力线）」写进该列表；
     normal_buy_out 传入 list 时，普通买点（★买/准备买入/低吸买点等）写进该列表；
     两者由 main 合并成一条「普通买卖点」独立钉钉。不传则仍并入 signals_out/hits（旧行为）。
@@ -1131,6 +1141,12 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
     sources = []
     pending = {}
     fired = state["fired"]
+    # 2026-12-31 合并兼容：旧 state 里「超强买点」的去重键一次性迁移为「黄金买点」，
+    # 否则合并当日同一信号会被当成新信号重推（幂等，新键已存在时保留其值）。
+    for old_key in [k for k in fired if "|sig|超强买点|" in k]:
+        new_key = old_key.replace("|sig|超强买点|", "|sig|黄金买点|")
+        old_val = fired.pop(old_key)
+        fired.setdefault(new_key, old_val)
     cursors = state["sig_cursor"]
     today = now.strftime("%Y%m%d")
     today_str = now.strftime("%Y-%m-%d")
@@ -1216,8 +1232,10 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
         def sig_key(bar, s):
             # cross 类按 bar 时间戳去重（一天可多次出现独立买点）；
             # state 类按交易日去重（连续成立，一天只提醒一次）
-            return (f"{code}|sig|{s['name']}|day" if s["kind"] == "state"
-                    else f"{code}|sig|{s['name']}|{bar['ts']}")
+            # 名称先归一：旧「超强买点」已推过的键同样命中，合并当日不会重推
+            name = canon_signal_name(s["name"])
+            return (f"{code}|sig|{name}|day" if s["kind"] == "state"
+                    else f"{code}|sig|{name}|{bar['ts']}")
 
         picked = []
         for bar in candidates:
@@ -1238,7 +1256,7 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
                     "code": code,
                     "stock": r["name"],
                     "side": s["side"],
-                    "signal": s["name"],
+                    "signal": canon_signal_name(s["name"]),
                     "price": round(price, 3),
                     "chg": (changes or {}).get(code),
                 })
@@ -1251,7 +1269,7 @@ def check_tdx_signals(rules, state, now, prices=None, changes=None, bars_out=Non
         # 走 normal_sell_out（合并提醒），避免刷屏冲淡黄金卖点。
         target = signals_out if signals_out is not None else hits
         # 本轮新信号拆成三组，保证强/普通买卖点不混在一条里：
-        #   strong  最高优先级：黄金/超强买点、过中线过滤的卖点（展示为黄金卖点）
+        #   strong  最高优先级：黄金买点、过中线过滤的卖点（展示为黄金卖点）
         #   n_sell  普通卖点（跌破阻力线）
         #   n_buy   普通买点（★买/准备买入/低吸买点等）
         buckets = []
@@ -3632,9 +3650,9 @@ def run_picker(now, state):
 # SECTION: main
 def _signal_grade(rec):
     """判断一条信号的强弱档：返回 '黄金' 或 '普通'。
-    强=超强/黄金买点、过中线过滤的卖点（展示为黄金卖点）；
+    强=黄金买点（含历史「超强买点」）、过中线过滤的卖点（展示为黄金卖点）；
     普通=普通买点(★买/准备买入/低吸买点等)、跌破阻力线普通卖点。"""
-    side, name = rec.get("side"), rec.get("signal")
+    side, name = rec.get("side"), canon_signal_name(rec.get("signal"))
     if side == "sell":
         return "普通" if name == NORMAL_SELL_NEW_NAME else "黄金"
     return "黄金" if name in STRONG_BUY_SIGNAL_NAMES else "普通"
@@ -3829,16 +3847,19 @@ def _report_success_stats(records, close_map, excess=None):
     total = bucket()
     by_side = {"买": bucket(), "卖": bucket()}
     by_grade = {"黄金": bucket(), "普通": bucket()}
+    by_grade_side = {g + s: bucket() for g in ("黄金", "普通") for s in ("买", "卖")}
     by_signal, by_stock = {}, {}
     # 时段×方向统计（周报/月报展示用；无时段信息的信号不计入）
     by_slot = {label: {"买": bucket(), "卖": bucket()} for label, _, _ in TIME_SLOTS}
 
     for x, close, price, valid, pct in prepared:
         side = "买" if x.get("side") == "buy" else "卖"
-        sig = x.get("signal", "?")
+        sig = canon_signal_name(x.get("signal", "?"))
         stock = x.get("stock", "?")
         slot = _slot_of(x.get("hhmm"))
-        buckets = [total, by_side[side], by_grade[_signal_grade(x)],
+        grade = _signal_grade(x)
+        buckets = [total, by_side[side], by_grade[grade],
+                   by_grade_side[grade + side],
                    by_signal.setdefault(sig, bucket()),
                    by_stock.setdefault(stock, bucket())]
         if slot is not None:
@@ -3862,6 +3883,7 @@ def _report_success_stats(records, close_map, excess=None):
         for b in buckets:
             b[key] += 1
     return {"total": total, "side": by_side, "grade": by_grade,
+            "grade_side": by_grade_side,
             "signal": by_signal, "stock": by_stock, "slot": by_slot,
             "excess": bool(excess)}
 
@@ -3956,10 +3978,21 @@ def _advice_lines(stats, period_name="本期"):
         # 可能是黄金级里卖出占比高、或单周样本波动，提示继续观察而非直接改参数。
         if stats.get("excess"):
             lines.append(f"- 普通级成功率 {_success_rate(normal)[0]} 高于黄金级 {_success_rate(gold)[0]}，"
-                         f"但已剔除大盘影响，多为卖出占比/单周波动所致，建议多观察几周再定，勿据此认定黄金触发条件失效。")
+                         f"已剔除大盘同涨同跌，说明「黄金级」只代表触发更严/推送优先级更高，"
+                         f"并不等于历史胜率更高，勿据此认定触发条件失效或贸然放宽。")
         else:
             lines.append(f"- 普通级成功率 {_success_rate(normal)[0]} 高于黄金级 {_success_rate(gold)[0]}，"
                          f"注意绝对口径在普涨日会低估卖出密集的黄金级，建议结合超额口径一起看。")
+
+    # 卖出细分诊断（2026-12-31）：月报实测黄金卖点(中线过滤)低于普通卖点(跌破阻力线)，
+    # 显式提示，避免「最高优先级」被误解为更高胜率；仅提示、不改触发公式。
+    gs, ns = (stats.get("grade_side") or {}).get("黄金卖"), (stats.get("grade_side") or {}).get("普通卖")
+    if gs and ns:
+        gd2, nd2 = _rate_num(gs), _rate_num(ns)
+        if gd2 is not None and nd2 is not None and nd2 - gd2 >= 10:
+            lines.append(f"- 卖出细分：黄金卖点（中线过滤）成功率 {_success_rate(gs)[0]} 明显低于"
+                         f"普通卖点（跌破阻力线）{_success_rate(ns)[0]}，最高优先级仅代表信号类型，"
+                         f"操作上可结合阻力线卖点一起看；暂不调整触发参数，继续积累样本。")
 
     buy, sell = stats["side"]["买"], stats["side"]["卖"]
     bd, sd = _rate_num(buy), _rate_num(sell)
@@ -4466,7 +4499,7 @@ def run_report(report_type, now):
 
     sides = Counter("买" if x.get("side") == "buy" else "卖" for x in records)
     grades = Counter(_signal_grade(x) for x in records)
-    sigs = Counter(x.get("signal", "?") for x in records)
+    sigs = Counter(canon_signal_name(x.get("signal", "?")) for x in records)
     stocks = Counter(x.get("stock", "?") for x in records)
     _topn = REPORT_STOCK_TOPN if REPORT_STOCK_TOPN > 0 else 12
     _mention_named = [n for n in MENTION_STOCKS if n]

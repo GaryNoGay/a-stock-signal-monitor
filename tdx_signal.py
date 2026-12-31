@@ -34,19 +34,20 @@
   分级卖点：普通卖点 = 现价自上而下穿越分时阻力线（上轨 = 日低+P1*0.875），
             不看中线距离、每次穿越都报（按 bar 时间戳去重），合并进普通提醒；
             RESISTANCE_SELL_ENABLED=0 关闭。
-  叠加：超强买点 = 任一分时买点 且 同一分钟主力吸筹够强
-        （VAR7 为通达信「主力吸货」VAR1~VAR7 公式复现，见 absorb_values；
-         门槛为 VAR7 >= 本轮峰值 × STRONG_ABSORB_RATIO，默认 0.4）
-        命中时替换掉该分钟的普通买点，避免重复推送；详情保留原买点名称。
+  叠加：黄金买点（2026-12-31 起合并原「超强买点」+「黄金买点」）= 任一分时买点
+        且通过五重过滤（吸筹 V7>0、价≥MA(C,20)×0.98、量>MA(V,5)×1.2、价<中线1），
+        其中叠加底背离（38 分钟新低 + 趋势线拐头）者在 detail 里标注「底背离」，
+        未叠加者标注「未形成底背离」，均替换该分钟普通买点避免重复。
+        SUPER_TRIPLE_FILTER=0 回退旧口径（吸筹 VAR7 >= 本轮峰值 × 0.4）。
        超强卖点 = 任一分时卖点 且 同一分钟主力出货够强
         （镜像指标见 distribution_values：高价创 38 分钟新高 + 收盘回落力度，
          EMA3 平滑后 >= 本轮峰值 × STRONG_DISTRIB_RATIO，默认 0.4），
         命中时替换该分钟普通卖点，详情保留原卖点名称；同样受中线过滤约束。
   买点过滤：普通买点须低于中线1 至少 BUY_BELOW_MID_PCT（默认 0.5%），
             紧贴中线的买点误报率高（实测涨概率 17% vs 深跌后 79%）。
-            在超强买点判断之后执行，超强买点不受影响；设 0 关闭过滤。
-  灰度降噪：默认隐藏「下单买入」（BB1~BB5 穿档），保留 ★买/准备买入/低吸/超强/黄金；
-            HIDE_ORDER_BUY=0 恢复。过滤在超强/黄金升级之后执行，不误伤升级信号。
+            在黄金买点判断之后执行，黄金买点不受影响；设 0 关闭过滤。
+  灰度降噪：默认隐藏「下单买入」（BB1~BB5 穿档），保留 ★买/准备买入/低吸/黄金；
+            HIDE_ORDER_BUY=0 恢复。过滤在黄金升级之后执行，不误伤升级信号。
   kind=cross  上穿类，瞬时出现，按「标的|信号|bar 时间戳」去重
   kind=state  状态类，会连续成立，按「标的|信号|交易日」去重（一天一次）
 """
@@ -594,11 +595,10 @@ def analyze(bars):
     filt_buy = filter_sig([t <= 11 for t in trend], 15)
     filt_sell = filter_sig([t > 89 for t in trend], 15)
 
-    # ===== 超强买点五重过滤（对齐用户通达信「分时TP」公式）=====
+    # ===== 黄金买点五重过滤（对齐用户通达信「分时TP」公式）=====
     # 吸货共振:=V7>0; 趋势过滤:=C>MA(C,20); 量能过滤:=V>MA(V,5)*1.2;
     # 位置过滤:=C<中线1; 超强条件:=(BB OR 低吸买点>0) AND 上述四项;
-    # 超强买点:=FILTER(超强条件,15);
-    # 黄金买点:=FILTER(超强条件 AND 底背离,15);
+    # 黄金买点:=FILTER(超强条件,15); 底背离子档在 detail 中标注，不再拆成两个信号名。
     # 底背离:=LOW<=LLV(LOW,38) AND 趋势线>REF(趋势线,1)
     # 说明：BB=BB1..BB5（不含 BB0「★买」），低吸买点=G 拐头+G<Z+趋势线<8；
     #      位置由「位置过滤」统一判断，故 BB/低吸 原始条件里不含 C<中线1。
@@ -638,7 +638,7 @@ def analyze(bars):
 
         base = f"趋势线 {_fmt(t)}｜现价 {_fmt(c, 3)}｜中线1 {_fmt(m, 3)}"
 
-        buy_start = len(signals)  # 买入段起点，供「超强买点」叠加判断用
+        buy_start = len(signals)  # 买入段起点，供「黄金买点」升级判断用
 
         # ---------------- 买入 ----------------
         # BB0:=REF(趋势线,1)<11 AND CROSS(趋势线,11) AND C<中线1  -> ★买
@@ -666,9 +666,9 @@ def analyze(bars):
             add("低吸买点", "buy", "state",
                 f"G 拐头向上（{_fmt(g1[i])}→{_fmt(G[i])}）且趋势线<8，" + base)
 
-        # 超强买点 / 黄金买点（对齐通达信「分时TP」公式）：
-        # 按五重过滤 + FILTER(...,15) 判定，命中时替换本分钟普通买点避免重复推送。
-        # 黄金买点 = 五重过滤 + 底背离（更稀有），优先级高于超强买点。
+        # 黄金买点（2026-12-31 起合并原超强买点 + 黄金买点）：
+        # 均按五重过滤 + FILTER(...,15) 判定，命中时替换本分钟普通买点避免重复推送。
+        # 带底背离者成功率更高，保留在 detail 中不拆成两个信号名；
         # SUPER_TRIPLE_FILTER=0 时回退旧「吸筹 VAR7>=峰值×0.4」口径。
         buy_hits = [s for s in signals[buy_start:] if s["side"] == "buy"]
         if buy_hits:
@@ -682,30 +682,30 @@ def analyze(bars):
                         f"(低点≤38分钟新低 且 趋势线拐头向上)，" + base)
                 elif super_filtered[i]:
                     del signals[buy_start:]
-                    add("超强买点", "buy", kind,
-                        f"分时买点（{'、'.join(orig_names)}）通过五重过滤 "
+                    add("黄金买点", "buy", kind,
+                        f"分时买点（{'、'.join(orig_names)}）通过五重过滤（未形成底背离） "
                         f"(吸筹V7>0、价≥{TRIPLE_MA_CLOSE}均线×{TRIPLE_TREND_RATIO}、"
                         f"量>MA5×{TRIPLE_VOL_RATIO}、价<中线1)，" + base)
             elif absorb[i] >= absorb_line and absorb_line > 0:
                 del signals[buy_start:]
-                add("超强买点", "buy", kind,
+                add("黄金买点", "buy", kind,
                     f"分时买点（{'、'.join(orig_names)}）叠加主力吸筹放量 "
                     f"VAR7={absorb[i]:.2f}（门槛 {absorb_line:.2f}），" + base)
 
-        # 灰度降噪：隐藏「下单买入」（BB1~BB5），但放在超强/黄金升级之后，
-        # 避免把本应升级为超强/黄金的普通买点提前删掉。
+        # 灰度降噪：隐藏「下单买入」（BB1~BB5），但放在黄金升级之后，
+        # 避免把本应升级的普通买点提前删掉。
         if HIDE_ORDER_BUY:
             signals[buy_start:] = [s for s in signals[buy_start:]
                                    if s["name"] != "下单买入"]
 
         # 普通买点过滤：紧贴中线（跌得不够深）的买点误报率高，丢弃。
-        # 放在超强买点判断之后：命中超强/黄金时普通买点已被替换，
+        # 放在黄金买点判断之后：命中时普通买点已被替换，
         # 这里按名字排除，保证升级信号不受影响。
         if BUY_BELOW_MID_PCT > 0 and m:
             below_pct = (1 - c / m) * 100  # 现价低于中线的百分比，买点场景下恒为正
             if below_pct < BUY_BELOW_MID_PCT:
                 signals[buy_start:] = [s for s in signals[buy_start:]
-                                       if s["name"] in ("超强买点", "黄金买点")]
+                                       if s["name"] == "黄金买点"]
 
         # ---------------- 卖出 ----------------
         # 卖点过滤：现价距中线过远（仍在强势区）时，趋势线高位回落多为洗盘而非真跌，
